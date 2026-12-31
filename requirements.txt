@@ -1,3 +1,4 @@
+# compatible with python=3.12
 # Core builder dependencies
 # wordfreq[cjk] enables full 40+ language support including Chinese (jieba) and Japanese/Korean (MeCab)
 wordfreq[cjk]>=3.1.1

@@ -240,6 +240,18 @@ CEFR_ZIPF_THRESHOLDS: List[Tuple[str, float]] = [
     ("C2", 0.01),
 ]
 
+CEFR_ORDER: List[str] = ["A1", "A2", "B1", "B2", "C1", "C2", "Unranked"]
+
+
+def zipf_to_cefr(zipf: float) -> str:
+    """Maps a summed-lemma Zipf score to its reference CEFR frequency band."""
+    if zipf <= 0.0:
+        return "Unranked"
+    for level, min_zipf in CEFR_ZIPF_THRESHOLDS:
+        if zipf >= min_zipf:
+            return level
+    return "C2"
+
 # Source-language self-describing display labels per language pack:
 # (scope, key) -> (sort_order, label, native_cue)
 # Only rows referenced by entries in the built database are written to `labels`.

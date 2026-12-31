@@ -10,6 +10,7 @@ Outputs per language:
   - lexicon_<lang>.sqlite.gz (or .sqlite.zip)
   - ATTRIBUTION_<lang>.md (exact source & Tatoeba contributor attributions)
   - manifest.json (merged release index with SHA-256 checksums and sizes)
+  - reports/build_report_v<version>.md (automated Markdown statistics & data quality report)
 
 Code license: MIT (see LICENSE-CODE)
 Generated data license: CC BY-SA 4.0 (see LICENSE-DATA)
@@ -55,7 +56,9 @@ from lexicon_config import (
     REGISTER_TAGS,
     SCHEMA_VERSION,
     SENSE_TAG_STRIP,
+    zipf_to_cefr,
 )
+from lexicon_report import LanguageStatsCollector, write_build_report
 
 LANG_PREFIX_RE = re.compile(r"^[a-z]{2,3}:", re.IGNORECASE)
 WORD_TOKEN_RE = re.compile(r"[^\W\d_]+(?:['’-][^\W\d_]+)*", re.UNICODE)
@@ -104,6 +107,18 @@ def iter_kaikki_jsonl(
                 yield json.loads(line)
 
 
+def iter_kaikki_jsonl_with_sizes(
+    gz_path: Path, limit: Optional[int] = None
+) -> Iterable[Tuple[Dict[str, Any], int]]:
+    with gzip.open(gz_path, "rt", encoding="utf-8") as f:
+        for i, line in enumerate(f):
+            if limit is not None and i >= limit:
+                break
+            stripped = line.strip()
+            if stripped:
+                yield json.loads(stripped), len(stripped.encode("utf-8"))
+
+
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -118,7 +133,10 @@ def sha256_file(path: Path) -> str:
 
 
 def build_tatoeba_index(
-    bz2_path: Path, lang_code: str, max_per_token: int = 25
+    bz2_path: Path,
+    lang_code: str,
+    max_per_token: int = 25,
+    stats_out: Optional[Dict[str, int]] = None,
 ) -> Tuple[List[Tuple[int, str, str, float]], Dict[str, List[int]]]:
     """
     Loads Tatoeba `sentences_detailed.tsv.bz2`, filters to concise sentences
@@ -160,6 +178,10 @@ def build_tatoeba_index(
         f"[{lang_code}] Tatoeba indexed: total={total_raw:,} | "
         f"clean(4-14w)={len(clean_sents):,} | unique_tokens={len(token_to_sents):,}"
     )
+    if stats_out is not None:
+        stats_out["raw_sentences"] = total_raw
+        stats_out["clean_sentences"] = len(clean_sents)
+        stats_out["unique_tokens"] = len(token_to_sents)
     return clean_sents, token_to_sents
 
 
@@ -327,6 +349,7 @@ def structure_forms(
     clean_forms: List[Dict[str, Any]],
     pos: str,
     word: str,
+    unmapped_out: Optional[List[Tuple[str, Tuple[str, ...]]]] = None,
 ) -> Tuple[Dict[str, Any], Dict[str, Dict[str, str]]]:
     """
     Converts flat `clean_forms` into:
@@ -341,9 +364,14 @@ def structure_forms(
         if slot not in inflections[group]:
             inflections[group][slot] = form
 
+    def _record_unmapped(form: str, tags: List[str]) -> None:
+        if unmapped_out is not None:
+            unmapped_out.append((form, tuple(tags)))
+
     for f_obj in clean_forms:
         form = f_obj["form"]
-        tset = set(f_obj.get("tags") or [])
+        tags = f_obj.get("tags") or []
+        tset = set(tags)
 
         if "comparative" in tset and "comparative" not in headline:
             headline["comparative"] = form
@@ -398,7 +426,7 @@ def structure_forms(
                     grp = "subj_pres"
                 if pslot:
                     _put(grp, pslot, form)
-                continue
+                    continue
 
             if "conditional" in tset and pslot:
                 _put("cond", pslot, form)
@@ -421,6 +449,7 @@ def structure_forms(
             if "present" in tset and pslot:
                 _put("pres_ind", pslot, form)
                 continue
+            _record_unmapped(form, tags)
             continue
 
         if pos in ("noun", "name", "pron"):
@@ -453,6 +482,7 @@ def structure_forms(
                 if "masculine" in tset and "masculine" not in headline:
                     headline["masculine"] = form
                     continue
+            _record_unmapped(form, tags)
             continue
 
         if pos == "adj":
@@ -468,7 +498,12 @@ def structure_forms(
             if "plural" in tset:
                 _put("adj_forms", "pl", form)
                 continue
+            if "strong" in tset and "nominative" in tset:
+                continue
+            _record_unmapped(form, tags)
             continue
+
+        _record_unmapped(form, tags)
 
     if pos == "verb":
         p1 = inflections.get("pres_ind", {}).get("3s") or inflections.get(
@@ -553,6 +588,7 @@ def compute_summed_lemma_zipf(
 def select_best_sense(
     raw_senses: Iterable[Dict[str, Any]],
     tatoeba_examples: Optional[List[str]] = None,
+    meta_out: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     scored: List[Tuple[float, int, Dict[str, Any], Optional[str], List[str]]] = []
     use_tatoeba = bool(tatoeba_examples)
@@ -616,10 +652,14 @@ def select_best_sense(
         scored.append((score, idx, clean_s, gender, s_examples))
 
     if not scored:
+        if meta_out is not None:
+            meta_out["selected_index"] = -1
         return None, None
 
     scored.sort(key=lambda item: (-item[0], item[1]))
-    _, _, best_sense, gender, win_examples = scored[0]
+    _, win_idx, best_sense, gender, win_examples = scored[0]
+    if meta_out is not None:
+        meta_out["selected_index"] = win_idx
 
     if use_tatoeba:
         best_sense["examples"] = tatoeba_examples[:MAX_EXAMPLES]
@@ -640,6 +680,7 @@ def transform_entry(
     lang_code: str,
     clean_sents: List[Tuple[int, str, str, float]],
     token_to_sents: Dict[str, List[int]],
+    diagnostics_out: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]], float, List[Tuple[int, str]]]:
     """
     Returns:
@@ -650,9 +691,15 @@ def transform_entry(
     pos = (entry.get("pos") or "").strip()
     has_wf = lang_code in AVAILABLE_WORDFREQ_LANGS
 
-    clean_forms = filter_forms(entry.get("forms") or [], pos=pos)
+    raw_forms = entry.get("forms") or []
+    clean_forms = filter_forms(raw_forms, pos=pos)
     zipf = compute_summed_lemma_zipf(word, clean_forms, lang_code)
-    headline, inflections = structure_forms(clean_forms, pos=pos, word=word)
+    unmapped_forms: Optional[List[Tuple[str, Tuple[str, ...]]]] = (
+        [] if diagnostics_out is not None else None
+    )
+    headline, inflections = structure_forms(
+        clean_forms, pos=pos, word=word, unmapped_out=unmapped_forms
+    )
 
     tat_sents, tat_attrs = select_tatoeba_examples(
         word=word,
@@ -671,7 +718,10 @@ def transform_entry(
         + list(entry.get("derived") or [])
     )
     raw_categories: List[Any] = list(entry.get("categories") or [])
+    had_wikt_ex = False
     for s in raw_senses:
+        if not had_wikt_ex and s.get("examples"):
+            had_wikt_ex = True
         raw_antonyms.extend(s.get("antonyms") or [])
         raw_synonyms.extend(s.get("synonyms") or [])
         raw_related.extend(s.get("hyponyms") or [])
@@ -679,7 +729,20 @@ def transform_entry(
         raw_related.extend(s.get("derived") or [])
         raw_categories.extend(s.get("categories") or [])
 
-    best_sense, gender = select_best_sense(raw_senses, tatoeba_examples=tat_sents)
+    sense_meta: Optional[Dict[str, Any]] = {} if diagnostics_out is not None else None
+    best_sense, gender = select_best_sense(
+        raw_senses, tatoeba_examples=tat_sents, meta_out=sense_meta
+    )
+
+    if diagnostics_out is not None:
+        diagnostics_out["raw_form_count"] = len(raw_forms)
+        diagnostics_out["unmapped_forms"] = unmapped_forms or []
+        diagnostics_out["raw_sense_count"] = len(raw_senses)
+        diagnostics_out["selected_sense_index"] = (
+            sense_meta.get("selected_index", -1) if sense_meta else -1
+        )
+        diagnostics_out["had_wikt_ex"] = had_wikt_ex
+        diagnostics_out["used_tatoeba_ex"] = bool(tat_sents)
 
     antonyms = _extract_word_list(raw_antonyms, exclude_lower=word_lower)[:MAX_ANTONYMS]
     synonyms = _extract_word_list(raw_synonyms, exclude_lower=word_lower)[:MAX_SYNONYMS]
@@ -762,7 +825,9 @@ def init_sqlite(db_path: Path) -> sqlite3.Connection:
 
 
 def build_pack_labels(
-    lang_code: str, used_keys: Set[Tuple[str, str]]
+    lang_code: str,
+    used_keys: Set[Tuple[str, str]],
+    fallback_out: Optional[List[Tuple[str, str]]] = None,
 ) -> List[Tuple[str, str, int, str, Optional[str]]]:
     catalog = LABEL_CATALOG.get(lang_code, {})
     rows: List[Tuple[str, str, int, str, Optional[str]]] = []
@@ -771,6 +836,8 @@ def build_pack_labels(
             sort_order, label, native_cue = catalog[(scope, key)]
         else:
             sort_order, label, native_cue = (999, key.replace("_", " ").title(), None)
+            if fallback_out is not None:
+                fallback_out.append((scope, key))
         rows.append((scope, key, sort_order, label, native_cue))
     rows.sort(key=lambda r: (r[0], r[2], r[1]))
     return rows
@@ -847,6 +914,7 @@ def build_language_pack(
     limit: Optional[int] = None,
     use_tatoeba: bool = True,
     base_url: Optional[str] = None,
+    stats_out: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     if lang_code not in LANGUAGES:
         raise ValueError(
@@ -856,13 +924,39 @@ def build_language_pack(
     output_dir.mkdir(parents=True, exist_ok=True)
 
     kaikki_path = download_file(cfg["kaikki_url"], cache_dir / cfg["kaikki_filename"])
+    tatoeba_path: Optional[Path] = None
     clean_sents: List[Tuple[int, str, str, float]] = []
     token_to_sents: Dict[str, List[int]] = {}
+    tatoeba_index_stats: Dict[str, int] = {}
     if use_tatoeba:
         tatoeba_path = download_file(
             cfg["tatoeba_url"], cache_dir / cfg["tatoeba_filename"]
         )
-        clean_sents, token_to_sents = build_tatoeba_index(tatoeba_path, lang_code)
+        clean_sents, token_to_sents = build_tatoeba_index(
+            tatoeba_path, lang_code, stats_out=tatoeba_index_stats
+        )
+
+    collector = LanguageStatsCollector(
+        lang_code=lang_code,
+        lang_name=cfg["name"],
+        native_name=cfg["native_name"],
+        pack_version=pack_version,
+        archive_format=archive_format,
+        keep_sqlite=keep_sqlite,
+        min_zipf=min_zipf,
+        limit=limit,
+        use_tatoeba=use_tatoeba,
+        kaikki_path=kaikki_path,
+        kaikki_url=cfg["kaikki_url"],
+        tatoeba_path=tatoeba_path,
+        tatoeba_url=cfg["tatoeba_url"] if use_tatoeba else None,
+    )
+    if tatoeba_index_stats:
+        collector.set_tatoeba_index_stats(
+            raw_sentences=tatoeba_index_stats["raw_sentences"],
+            clean_sentences=tatoeba_index_stats["clean_sentences"],
+            unique_tokens=tatoeba_index_stats["unique_tokens"],
+        )
 
     sqlite_path = output_dir / f"lexicon_{lang_code}.sqlite"
     conn = init_sqlite(sqlite_path)
@@ -878,31 +972,38 @@ def build_language_pack(
     lemma_count = 0
     skipped_low_zipf = 0
 
-    for entry in tqdm(
-        iter_kaikki_jsonl(kaikki_path, limit=limit),
+    for entry, raw_bytes in tqdm(
+        iter_kaikki_jsonl_with_sizes(kaikki_path, limit=limit),
         desc=f"Building lexicon_{lang_code}",
     ):
+        collector.record_raw_entry(raw_bytes)
         word = (entry.get("word") or "").strip()
         if not word:
+            collector.skipped_empty_word += 1
             continue
         word_lower = word.lower()
 
         if is_form_of_only_entry(entry):
+            collector.form_of_only_entries += 1
             targets = extract_form_of_targets(entry)
             if targets:
                 deferred_form_of.append((word_lower, targets))
             continue
 
+        diag: Dict[str, Any] = {}
         struct, clean_forms, zipf, tat_attrs = transform_entry(
             entry=entry,
             lang_code=lang_code,
             clean_sents=clean_sents,
             token_to_sents=token_to_sents,
+            diagnostics_out=diag,
         )
         if not struct.get("sense"):
+            collector.skipped_no_sense += 1
             continue
         if min_zipf > 0.0 and zipf < min_zipf:
             skipped_low_zipf += 1
+            collector.skipped_low_zipf += 1
             continue
 
         entry_json = json.dumps(struct, ensure_ascii=False, separators=(",", ":"))
@@ -921,6 +1022,21 @@ def build_language_pack(
         assert lemma_id is not None
         lemma_count += 1
         word_lower_to_ids[word_lower].append(lemma_id)
+
+        collector.record_lemma(
+            raw_bytes=raw_bytes,
+            struct=struct,
+            entry_json_bytes=len(entry_json.encode("utf-8")),
+            clean_forms=clean_forms,
+            zipf=zipf,
+            cefr_bucket=zipf_to_cefr(zipf),
+            raw_form_count=diag["raw_form_count"],
+            unmapped_forms=diag["unmapped_forms"],
+            raw_sense_count=diag["raw_sense_count"],
+            selected_sense_index=diag["selected_sense_index"],
+            had_wikt_ex=diag["had_wikt_ex"],
+            used_tatoeba_ex=diag["used_tatoeba_ex"],
+        )
 
         # Register reverse surface-form lookup entries from this lemma's own inflections
         for f_obj in clean_forms:
@@ -950,11 +1066,22 @@ def build_language_pack(
                 tatoeba_contributors.add(user)
 
     # Resolve standalone Kaikki `form_of` redirects into `form_lookup`
+    inflection_lookup_count = len(form_lookup_pairs)
+    resolved_redirects = 0
     for surf_lower, targets in deferred_form_of:
+        matched_any = False
         for target_lower in targets:
             for lid in word_lower_to_ids.get(target_lower, ()):
                 if surf_lower != target_lower:
                     form_lookup_pairs.add((surf_lower, lid))
+                    matched_any = True
+        if matched_any:
+            resolved_redirects += 1
+
+    collector.form_lookup_from_inflections = inflection_lookup_count
+    collector.form_lookup_from_redirects = len(form_lookup_pairs) - inflection_lookup_count
+    collector.deferred_form_of_total = len(deferred_form_of)
+    collector.deferred_form_of_resolved = resolved_redirects
 
     # Bulk-insert reverse lookup rows
     cur.executemany(
@@ -963,7 +1090,10 @@ def build_language_pack(
     )
 
     # Insert minimal self-describing `labels` rows
-    label_rows = build_pack_labels(lang_code, used_label_keys)
+    fallback_labels: List[Tuple[str, str]] = []
+    label_rows = build_pack_labels(
+        lang_code, used_label_keys, fallback_out=fallback_labels
+    )
     cur.executemany(
         "INSERT INTO labels (scope, key, sort_order, label, native_cue) VALUES (?, ?, ?, ?, ?)",
         label_rows,
@@ -1040,6 +1170,20 @@ def build_language_pack(
     }
     if base_url:
         pack_info["url"] = f"{base_url.rstrip('/')}/{archive_path.name}"
+
+    if stats_out is not None:
+        named_contributor_count = sum(
+            1 for u in tatoeba_contributors if u and u != r"\N"
+        )
+        stats_out.update(
+            collector.to_dict(
+                pack_info=pack_info,
+                output_dir=output_dir,
+                label_rows=label_rows,
+                fallback_labels=fallback_labels,
+                tatoeba_contributor_count=named_contributor_count,
+            )
+        )
 
     print(
         f"[{lang_code}] Built {archive_path.name}: "
@@ -1136,6 +1280,23 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Optional base URL prefix for pack download links in manifest.json.",
     )
+    parser.add_argument(
+        "--reports-dir",
+        type=Path,
+        default=Path("reports"),
+        help="Directory for generated Markdown build & quality reports (default: reports).",
+    )
+    parser.add_argument(
+        "--report-file",
+        type=Path,
+        default=None,
+        help="Optional explicit Markdown report path (overrides --reports-dir naming).",
+    )
+    parser.add_argument(
+        "--no-report",
+        action="store_true",
+        help="Skip generating the Markdown statistics report.",
+    )
     args = parser.parse_args()
     if not args.all and not args.lang:
         parser.error("Specify --lang <codes...> or --all.")
@@ -1146,7 +1307,9 @@ def main() -> None:
     args = parse_args()
     langs = sorted(LANGUAGES.keys()) if args.all else args.lang
     built: Dict[str, Dict[str, Any]] = {}
+    built_stats: Dict[str, Dict[str, Any]] = {}
     for lc in langs:
+        lang_stats: Dict[str, Any] = {}
         built[lc] = build_language_pack(
             lang_code=lc,
             cache_dir=args.cache_dir,
@@ -1158,9 +1321,23 @@ def main() -> None:
             limit=args.limit,
             use_tatoeba=not args.no_tatoeba,
             base_url=args.base_url,
+            stats_out=lang_stats,
         )
+        built_stats[lc] = lang_stats
     manifest_path = update_manifest(args.output_dir, built)
     print(f"\nUpdated manifest: {manifest_path}")
+    if not args.no_report:
+        repo_root = Path(__file__).resolve().parent
+        report_path = write_build_report(
+            built_stats=built_stats,
+            pack_version=args.version,
+            output_dir=args.output_dir,
+            reports_dir=args.reports_dir,
+            repo_root=repo_root,
+            report_file=args.report_file,
+            limit=args.limit,
+        )
+        print(f"Generated report: {report_path}")
 
 
 if __name__ == "__main__":
