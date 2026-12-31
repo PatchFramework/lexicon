@@ -1,0 +1,16 @@
+# Downloaded source dumps, virtual environments, and build artifacts
+data_cache/
+output/
+.venv/
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.DS_Store
+*.jsonl
+*.jsonl.gz
+*.tsv
+*.tsv.bz2
+*.sqlite
+*.sqlite.gz
+*.sqlite.zip
+*.part

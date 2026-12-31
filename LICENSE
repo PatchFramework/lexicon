@@ -1,0 +1,11 @@
+# Dual Licensing Notice
+
+This repository uses separate licenses for **source code** and **generated lexical datasets**:
+
+1. **Transformation Code & Tooling** (`*.py`, `*.ipynb`, documentation):
+   Licensed under the **MIT License**. See [LICENSE-CODE](./LICENSE-CODE).
+
+2. **Generated Lexical Databases & Derived Data** (`*.sqlite`, `*.sqlite.gz`, `*.sqlite.zip`, `manifest.json`, and any released lexical pack artifacts):
+   Licensed under the **Creative Commons Attribution-ShareAlike 4.0 International (CC BY-SA 4.0)** license. See [LICENSE-DATA](./LICENSE-DATA) and [ATTRIBUTION.md](./ATTRIBUTION.md).
+
+Both licenses permit commercial and non-commercial use. If you redistribute or adapt the generated lexical database files, you must provide proper attribution (see [ATTRIBUTION.md](./ATTRIBUTION.md) and each release's `ATTRIBUTION_<lang>.md`) and distribute derivative datasets under CC BY-SA 4.0 or a compatible ShareAlike license.

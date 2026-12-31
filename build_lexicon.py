@@ -1,0 +1,1167 @@
+#!/usr/bin/env python3
+"""
+Open Lexicon Builder
+
+Downloads, cleans, restructures, and enriches Kaikki.org (Wiktionary) JSONL dumps
+with Tatoeba example sentences and wordfreq Zipf frequency scores into compact,
+self-describing, read-only SQLite databases (`lexicon_<lang>.sqlite.gz`).
+
+Outputs per language:
+  - lexicon_<lang>.sqlite.gz (or .sqlite.zip)
+  - ATTRIBUTION_<lang>.md (exact source & Tatoeba contributor attributions)
+  - manifest.json (merged release index with SHA-256 checksums and sizes)
+
+Code license: MIT (see LICENSE-CODE)
+Generated data license: CC BY-SA 4.0 (see LICENSE-DATA)
+"""
+
+from __future__ import annotations
+
+import argparse
+import bz2
+import datetime as dt
+import gzip
+import hashlib
+import json
+import math
+import re
+import shutil
+import sqlite3
+import zipfile
+from collections import defaultdict
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+
+import requests
+from tqdm import tqdm
+from wordfreq import available_languages, word_frequency, zipf_frequency
+
+from lexicon_config import (
+    ADJ_EXCLUDED_GRID_TAGS,
+    CASE_GENDER_NUMBER_TAGS,
+    CATEGORY_BLOCKLIST_SUBSTRINGS,
+    EXCLUDED_FORM_PREFIXES,
+    EXCLUDED_FORM_TAGS,
+    GENDER_TAG_MAP,
+    HEAVY_PENALTY_SENSE_TAGS,
+    LABEL_CATALOG,
+    LANGUAGES,
+    MAX_ANTONYMS,
+    MAX_EXAMPLES,
+    MAX_RELATED_WORDS,
+    MAX_SYNONYMS,
+    META_GLOSS_PREFIXES,
+    MODERATE_PENALTY_SENSE_TAGS,
+    REGISTER_TAGS,
+    SCHEMA_VERSION,
+    SENSE_TAG_STRIP,
+)
+
+LANG_PREFIX_RE = re.compile(r"^[a-z]{2,3}:", re.IGNORECASE)
+WORD_TOKEN_RE = re.compile(r"[^\W\d_]+(?:['’-][^\W\d_]+)*", re.UNICODE)
+AVAILABLE_WORDFREQ_LANGS: frozenset[str] = frozenset(available_languages())
+PLACEHOLDER_FORMS: frozenset[str] = frozenset({"-", "—", "–", "―", "−", "none", "n/a", "?"})
+BARE_ARTICLES: frozenset[str] = frozenset(
+    {"der", "die", "das", "den", "dem", "des", "ein", "eine", "einen", "einem", "einer", "eines",
+     "el", "la", "los", "las", "un", "una", "unos", "unas",
+     "o", "a", "os", "as", "um", "uma", "uns", "umas", "the"}
+)
+
+
+# ---------------------------------------------------------------------------
+# Downloading & I/O helpers
+# ---------------------------------------------------------------------------
+
+
+def download_file(url: str, dest: Path, chunk_size: int = 1024 * 256) -> Path:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.exists() and dest.stat().st_size > 0:
+        print(f"[cached] {dest} ({dest.stat().st_size / 1e6:.1f} MB)")
+        return dest
+    tmp = dest.with_suffix(dest.suffix + ".part")
+    with requests.get(url, stream=True, timeout=120) as r:
+        r.raise_for_status()
+        total = int(r.headers.get("content-length", 0))
+        with open(tmp, "wb") as f, tqdm(
+            total=total, unit="B", unit_scale=True, desc=dest.name
+        ) as pbar:
+            for chunk in r.iter_content(chunk_size=chunk_size):
+                if chunk:
+                    f.write(chunk)
+                    pbar.update(len(chunk))
+    tmp.rename(dest)
+    return dest
+
+
+def iter_kaikki_jsonl(
+    gz_path: Path, limit: Optional[int] = None
+) -> Iterable[Dict[str, Any]]:
+    with gzip.open(gz_path, "rt", encoding="utf-8") as f:
+        for i, line in enumerate(f):
+            if limit is not None and i >= limit:
+                break
+            if line.strip():
+                yield json.loads(line)
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# Tatoeba indexing & example selection (1+ base form, up to 2 inflected forms)
+# ---------------------------------------------------------------------------
+
+
+def build_tatoeba_index(
+    bz2_path: Path, lang_code: str, max_per_token: int = 25
+) -> Tuple[List[Tuple[int, str, str, float]], Dict[str, List[int]]]:
+    """
+    Loads Tatoeba `sentences_detailed.tsv.bz2`, filters to concise sentences
+    (4-14 words, <=110 chars), ranks by average wordfreq readability, and builds
+    an inverted surface-token index.
+    """
+    has_wf = lang_code in AVAILABLE_WORDFREQ_LANGS
+    clean_sents: List[Tuple[int, str, str, float]] = []
+    total_raw = 0
+
+    with bz2.open(bz2_path, "rt", encoding="utf-8") as f:
+        for line in f:
+            parts = line.rstrip("\n").split("\t")
+            if len(parts) < 4:
+                continue
+            total_raw += 1
+            sid = int(parts[0])
+            text = " ".join(parts[2].split()).strip()
+            user = parts[3].strip()
+            tokens = WORD_TOKEN_RE.findall(text)
+            if 4 <= len(tokens) <= 14 and len(text) <= 110:
+                if has_wf:
+                    avg_zipf = sum(zipf_frequency(t, lang_code) for t in tokens) / len(
+                        tokens
+                    )
+                else:
+                    avg_zipf = 0.0
+                clean_sents.append((sid, text, user, avg_zipf))
+
+    clean_sents.sort(key=lambda x: x[3], reverse=True)
+
+    token_to_sents: Dict[str, List[int]] = defaultdict(list)
+    for idx, (_, text, _, _) in enumerate(clean_sents):
+        for tok in set(t.lower() for t in WORD_TOKEN_RE.findall(text)):
+            if len(token_to_sents[tok]) < max_per_token:
+                token_to_sents[tok].append(idx)
+
+    print(
+        f"[{lang_code}] Tatoeba indexed: total={total_raw:,} | "
+        f"clean(4-14w)={len(clean_sents):,} | unique_tokens={len(token_to_sents):,}"
+    )
+    return clean_sents, token_to_sents
+
+
+def select_tatoeba_examples(
+    word: str,
+    clean_forms: List[Dict[str, Any]],
+    lang_code: str,
+    clean_sents: List[Tuple[int, str, str, float]],
+    token_to_sents: Dict[str, List[int]],
+    max_total: int = MAX_EXAMPLES,
+    max_inflected: int = 2,
+) -> Tuple[List[str], List[Tuple[int, str]]]:
+    """
+    Selects up to `max_total` plain target-language sentences:
+      - At least 1 containing the base lemma (if available)
+      - Up to `max_inflected` (2) using distinct inflected forms (ranked by Zipf)
+      - Remaining slots filled with additional base-form sentences
+    Returns (sentences, [(sentence_id, username), ...]).
+    """
+    base = word.strip().lower()
+    if not base or " " in base or not token_to_sents:
+        return [], []
+
+    has_wf = lang_code in AVAILABLE_WORDFREQ_LANGS
+    inflected_forms: List[str] = []
+    seen_forms = {base}
+    for f_obj in clean_forms:
+        f_str = f_obj["form"].strip().lower()
+        if f_str and f_str not in seen_forms and " " not in f_str:
+            seen_forms.add(f_str)
+            inflected_forms.append(f_str)
+
+    used_idxs: Set[int] = set()
+    selected_base: List[int] = []
+    selected_inflected: List[int] = []
+
+    base_candidates = token_to_sents.get(base, [])
+    if base_candidates:
+        selected_base.append(base_candidates[0])
+        used_idxs.add(base_candidates[0])
+
+    if has_wf and len(inflected_forms) > 1:
+        inflected_forms.sort(key=lambda w: zipf_frequency(w, lang_code), reverse=True)
+
+    for form in inflected_forms:
+        if len(selected_inflected) >= max_inflected:
+            break
+        for idx in token_to_sents.get(form, []):
+            if idx not in used_idxs:
+                selected_inflected.append(idx)
+                used_idxs.add(idx)
+                break
+
+    for idx in base_candidates[1:]:
+        if len(selected_base) + len(selected_inflected) >= max_total:
+            break
+        if idx not in used_idxs:
+            selected_base.append(idx)
+            used_idxs.add(idx)
+
+    if not selected_base and len(selected_inflected) < max_total:
+        for form in inflected_forms:
+            if len(selected_inflected) >= max_total:
+                break
+            for idx in token_to_sents.get(form, []):
+                if idx not in used_idxs:
+                    selected_inflected.append(idx)
+                    used_idxs.add(idx)
+                    break
+
+    chosen = selected_base + selected_inflected
+    sentences = [clean_sents[i][1] for i in chosen]
+    attributions = [(clean_sents[i][0], clean_sents[i][2]) for i in chosen]
+    return sentences, attributions
+
+
+# ---------------------------------------------------------------------------
+# Entry sanitization & 2-layer structured transformation
+# ---------------------------------------------------------------------------
+
+
+def is_form_of_only_entry(entry: Dict[str, Any]) -> bool:
+    senses = entry.get("senses") or []
+    if not senses:
+        return False
+    return all(bool(s.get("form_of")) for s in senses)
+
+
+def extract_form_of_targets(entry: Dict[str, Any]) -> Set[str]:
+    targets: Set[str] = set()
+    for s in entry.get("senses") or []:
+        for fo in s.get("form_of") or []:
+            w = fo.get("word", "") if isinstance(fo, dict) else str(fo)
+            w = w.strip().lower()
+            if w:
+                targets.add(w)
+    return targets
+
+
+def _is_excluded_form_tags(tset: Set[str]) -> bool:
+    if tset & EXCLUDED_FORM_TAGS:
+        return True
+    return any(t.startswith(EXCLUDED_FORM_PREFIXES) for t in tset)
+
+
+def filter_forms(raw_forms: Iterable[Dict[str, Any]], pos: str) -> List[Dict[str, Any]]:
+    candidates: List[Tuple[str, List[str], frozenset]] = []
+    seen: Set[Tuple[str, frozenset]] = set()
+
+    for f_obj in raw_forms or []:
+        tags = [t for t in (f_obj.get("tags") or []) if t]
+        tset = frozenset(tags)
+        if _is_excluded_form_tags(tset) or "canonical" in tset:
+            continue
+        if pos == "adj":
+            if tset & ADJ_EXCLUDED_GRID_TAGS:
+                continue
+            if (tset & {"comparative", "superlative"}) and (
+                tset & CASE_GENDER_NUMBER_TAGS
+            ):
+                continue
+        form_str = (f_obj.get("form") or "").strip()
+        if not form_str or form_str.lower() in PLACEHOLDER_FORMS:
+            continue
+        # Guard against malformed Wiktionary article-split rows (e.g. 'der'/'die' attached to 'CIA')
+        if pos in ("noun", "name") and form_str.lower() in BARE_ARTICLES:
+            continue
+        dedup_key = (form_str, tset)
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+        candidates.append((form_str, tags, tset))
+
+    by_form: Dict[str, List[frozenset]] = defaultdict(list)
+    for form_str, _, tset in candidates:
+        by_form[form_str].append(tset)
+
+    clean_forms: List[Dict[str, Any]] = []
+    for form_str, tags, tset in candidates:
+        if tset and any(tset < other for other in by_form[form_str]):
+            continue
+        item: Dict[str, Any] = {"form": form_str}
+        if tags:
+            item["tags"] = tags
+        clean_forms.append(item)
+    return clean_forms
+
+
+def _extract_person_slot(tset: Set[str]) -> Optional[str]:
+    num = "s" if "singular" in tset else ("p" if "plural" in tset else None)
+    if not num:
+        return None
+    if "first-person" in tset:
+        return f"1{num}"
+    if "second-person" in tset:
+        if num == "s" and ("vos-form" in tset or "with-vos" in tset):
+            return "2s_vos"
+        return f"2{num}"
+    if "third-person" in tset:
+        return f"3{num}"
+    return None
+
+
+def structure_forms(
+    clean_forms: List[Dict[str, Any]],
+    pos: str,
+    word: str,
+) -> Tuple[Dict[str, Any], Dict[str, Dict[str, str]]]:
+    """
+    Converts flat `clean_forms` into:
+      - `headline`: promoted top-level keys (`plural`, `comparative`, `superlative`,
+        `principal`, `feminine`, `masculine`)
+      - `inflections`: grouped `{group_key: {slot_key: surface_form}}`
+    """
+    headline: Dict[str, Any] = {}
+    inflections: Dict[str, Dict[str, str]] = defaultdict(dict)
+
+    def _put(group: str, slot: str, form: str) -> None:
+        if slot not in inflections[group]:
+            inflections[group][slot] = form
+
+    for f_obj in clean_forms:
+        form = f_obj["form"]
+        tset = set(f_obj.get("tags") or [])
+
+        if "comparative" in tset and "comparative" not in headline:
+            headline["comparative"] = form
+            continue
+        if "superlative" in tset and "superlative" not in headline:
+            headline["superlative"] = form
+            continue
+
+        if pos == "verb":
+            pslot = _extract_person_slot(tset)
+
+            if "infinitive" in tset:
+                if pslot:
+                    _put("inf_pers", pslot, form)
+                else:
+                    _put("non_finite", "inf", form)
+                continue
+            if "gerund" in tset:
+                _put("non_finite", "ger", form)
+                continue
+            if "participle" in tset:
+                if "present" in tset:
+                    _put("non_finite", "part_pres", form)
+                    continue
+                if "past" in tset:
+                    if not (tset & {"feminine", "plural"}):
+                        _put("non_finite", "part_past", form)
+                    continue
+
+            if "imperative" in tset:
+                grp = "imp_neg" if "negative" in tset else "imp"
+                if pslot:
+                    _put(grp, pslot, form)
+                elif "singular" in tset:
+                    _put(grp, "2s", form)
+                elif "plural" in tset:
+                    _put(grp, "2p", form)
+                else:
+                    _put(grp, "base", form)
+                continue
+
+            if "subjunctive" in tset or "subjunctive-i" in tset or "subjunctive-ii" in tset:
+                if "subjunctive-i" in tset:
+                    grp = "subj_1"
+                elif "subjunctive-ii" in tset:
+                    grp = "subj_2"
+                elif "imperfect" in tset or "past" in tset:
+                    grp = "subj_impf"
+                elif "future" in tset:
+                    grp = "subj_fut"
+                else:
+                    grp = "subj_pres"
+                if pslot:
+                    _put(grp, pslot, form)
+                continue
+
+            if "conditional" in tset and pslot:
+                _put("cond", pslot, form)
+                continue
+            if "pluperfect" in tset and pslot:
+                _put("plup_ind", pslot, form)
+                continue
+            if "imperfect" in tset and pslot:
+                _put("impf_ind", pslot, form)
+                continue
+            if "preterite" in tset and pslot:
+                _put("pret_ind", pslot, form)
+                continue
+            if "future" in tset and pslot:
+                _put("fut_ind", pslot, form)
+                continue
+            if "past" in tset:
+                _put("past_ind", pslot or "base", form)
+                continue
+            if "present" in tset and pslot:
+                _put("pres_ind", pslot, form)
+                continue
+            continue
+
+        if pos in ("noun", "name", "pron"):
+            case_key = (
+                "nom"
+                if "nominative" in tset
+                else "gen"
+                if "genitive" in tset
+                else "dat"
+                if "dative" in tset
+                else "acc"
+                if "accusative" in tset
+                else None
+            )
+            if case_key:
+                num_grp = "pl" if "plural" in tset else "sg"
+                _put(num_grp, case_key, form)
+                if num_grp == "pl" and case_key == "nom" and "plural" not in headline:
+                    headline["plural"] = form
+                continue
+            if "plural" in tset:
+                if "plural" not in headline:
+                    headline["plural"] = form
+                continue
+            # Gendered noun counterparts (e.g., Lehrer -> Lehrerin, profesor -> profesora)
+            if "canonical" not in tset and form.lower() != word.lower():
+                if "feminine" in tset and "feminine" not in headline:
+                    headline["feminine"] = form
+                    continue
+                if "masculine" in tset and "masculine" not in headline:
+                    headline["masculine"] = form
+                    continue
+            continue
+
+        if pos == "adj":
+            if "feminine" in tset and "plural" in tset:
+                _put("adj_forms", "fp", form)
+                continue
+            if "masculine" in tset and "plural" in tset:
+                _put("adj_forms", "mp", form)
+                continue
+            if "feminine" in tset:
+                _put("adj_forms", "f", form)
+                continue
+            if "plural" in tset:
+                _put("adj_forms", "pl", form)
+                continue
+            continue
+
+    if pos == "verb":
+        p1 = inflections.get("pres_ind", {}).get("3s") or inflections.get(
+            "pres_ind", {}
+        ).get("1s")
+        p2 = (
+            inflections.get("past_ind", {}).get("3s")
+            or inflections.get("past_ind", {}).get("base")
+            or inflections.get("pret_ind", {}).get("1s")
+        )
+        p3 = (
+            inflections.get("non_finite", {}).get("part_past")
+            or inflections.get("non_finite", {}).get("ger")
+            or inflections.get("non_finite", {}).get("part_pres")
+        )
+        parts = [p for p in (p1, p2, p3) if p and p.lower() != word.lower()]
+        if parts:
+            headline["principal"] = list(dict.fromkeys(parts))
+
+    final_inflections = {g: slots for g, slots in inflections.items() if slots}
+    return headline, final_inflections
+
+
+def extract_clean_category_names(raw_categories: Iterable[Any]) -> List[str]:
+    result: List[str] = []
+    seen: Set[str] = set()
+    for cat in raw_categories or []:
+        name = cat.get("name", "") if isinstance(cat, dict) else str(cat)
+        name = name.strip()
+        if not name:
+            continue
+        if any(bad in name.lower() for bad in CATEGORY_BLOCKLIST_SUBSTRINGS):
+            continue
+        name = LANG_PREFIX_RE.sub("", name).strip()
+        if not name or len(name.split()) != 1:
+            continue
+        key = name.lower()
+        if key not in seen:
+            seen.add(key)
+            result.append(name)
+    return result
+
+
+def _extract_word_list(
+    items: Iterable[Any], exclude_lower: Optional[str] = None
+) -> List[str]:
+    out: List[str] = []
+    seen: Set[str] = set()
+    for item in items or []:
+        w = item.get("word", "") if isinstance(item, dict) else str(item)
+        w = w.strip()
+        if not w:
+            continue
+        wl = w.lower()
+        if exclude_lower and wl == exclude_lower:
+            continue
+        if wl not in seen:
+            seen.add(wl)
+            out.append(w)
+    return out
+
+
+def compute_summed_lemma_zipf(
+    word: str, clean_forms: List[Dict[str, Any]], lang_code: str
+) -> float:
+    """
+    Computes total lexeme Zipf frequency by summing linear probabilities across
+    the deduplicated set `{lemma} U {canonical inflected surface forms}` and
+    converting back via log10(total_prob * 1e9).
+    """
+    if lang_code not in AVAILABLE_WORDFREQ_LANGS:
+        return 0.0
+    surface_forms = {word.lower()}
+    for f_obj in clean_forms:
+        f_str = f_obj.get("form", "").strip()
+        if f_str and " " not in f_str:
+            surface_forms.add(f_str.lower())
+    total_prob = sum(word_frequency(f, lang_code) for f in surface_forms)
+    return round(math.log10(total_prob * 1e9), 2) if total_prob > 0 else 0.0
+
+
+def select_best_sense(
+    raw_senses: Iterable[Dict[str, Any]],
+    tatoeba_examples: Optional[List[str]] = None,
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    scored: List[Tuple[float, int, Dict[str, Any], Optional[str], List[str]]] = []
+    use_tatoeba = bool(tatoeba_examples)
+    all_wikt_examples: List[str] = []
+
+    for idx, s in enumerate(raw_senses or []):
+        glosses = [
+            g.strip()
+            for g in (s.get("glosses") or [])
+            if isinstance(g, str) and g.strip()
+        ]
+        if not glosses:
+            continue
+        s_tags = [t for t in (s.get("tags") or []) if t]
+        tset = set(s_tags)
+
+        score = 100.0 - 2.0 * idx
+        if s.get("form_of") or s.get("alt_of"):
+            score -= 200.0
+        if tset & HEAVY_PENALTY_SENSE_TAGS:
+            score -= 100.0
+        if tset & MODERATE_PENALTY_SENSE_TAGS:
+            score -= 30.0
+        if glosses[0].lower().startswith(META_GLOSS_PREFIXES):
+            score -= 20.0
+        if len(glosses[0]) > 180:
+            score -= 5.0
+
+        gender: Optional[str] = None
+        register: Optional[str] = None
+        regions: List[str] = []
+        remaining_tags: List[str] = []
+        for t in s_tags:
+            if t in GENDER_TAG_MAP:
+                gender = gender or GENDER_TAG_MAP[t]
+            elif t in REGISTER_TAGS:
+                register = register or t
+            elif t[0].isupper() and t != "Internet":
+                if t not in regions:
+                    regions.append(t)
+            elif t not in SENSE_TAG_STRIP:
+                remaining_tags.append(t)
+
+        s_examples: List[str] = []
+        if not use_tatoeba:
+            for ex in s.get("examples") or []:
+                txt = (ex.get("text") if isinstance(ex, dict) else str(ex)) or ""
+                txt = " ".join(txt.split()).strip()
+                if txt:
+                    s_examples.append(txt)
+                    if len(all_wikt_examples) < MAX_EXAMPLES:
+                        all_wikt_examples.append(txt)
+
+        clean_s: Dict[str, Any] = {"glosses": glosses}
+        if register:
+            clean_s["register"] = register
+        if regions:
+            clean_s["region"] = regions
+        if remaining_tags:
+            clean_s["tags"] = remaining_tags
+        scored.append((score, idx, clean_s, gender, s_examples))
+
+    if not scored:
+        return None, None
+
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    _, _, best_sense, gender, win_examples = scored[0]
+
+    if use_tatoeba:
+        best_sense["examples"] = tatoeba_examples[:MAX_EXAMPLES]
+    else:
+        chosen_ex = (
+            win_examples[:MAX_EXAMPLES]
+            if win_examples
+            else all_wikt_examples[:MAX_EXAMPLES]
+        )
+        if chosen_ex:
+            best_sense["examples"] = chosen_ex
+
+    return best_sense, gender
+
+
+def transform_entry(
+    entry: Dict[str, Any],
+    lang_code: str,
+    clean_sents: List[Tuple[int, str, str, float]],
+    token_to_sents: Dict[str, List[int]],
+) -> Tuple[Dict[str, Any], List[Dict[str, Any]], float, List[Tuple[int, str]]]:
+    """
+    Returns:
+      (structured_entry_dict, clean_forms, zipf_score, tatoeba_attributions)
+    """
+    word = (entry.get("word") or "").strip()
+    word_lower = word.lower()
+    pos = (entry.get("pos") or "").strip()
+    has_wf = lang_code in AVAILABLE_WORDFREQ_LANGS
+
+    clean_forms = filter_forms(entry.get("forms") or [], pos=pos)
+    zipf = compute_summed_lemma_zipf(word, clean_forms, lang_code)
+    headline, inflections = structure_forms(clean_forms, pos=pos, word=word)
+
+    tat_sents, tat_attrs = select_tatoeba_examples(
+        word=word,
+        clean_forms=clean_forms,
+        lang_code=lang_code,
+        clean_sents=clean_sents,
+        token_to_sents=token_to_sents,
+    )
+
+    raw_senses = entry.get("senses") or []
+    raw_antonyms: List[Any] = list(entry.get("antonyms") or [])
+    raw_synonyms: List[Any] = list(entry.get("synonyms") or [])
+    raw_related: List[Any] = (
+        list(entry.get("hyponyms") or [])
+        + list(entry.get("related") or [])
+        + list(entry.get("derived") or [])
+    )
+    raw_categories: List[Any] = list(entry.get("categories") or [])
+    for s in raw_senses:
+        raw_antonyms.extend(s.get("antonyms") or [])
+        raw_synonyms.extend(s.get("synonyms") or [])
+        raw_related.extend(s.get("hyponyms") or [])
+        raw_related.extend(s.get("related") or [])
+        raw_related.extend(s.get("derived") or [])
+        raw_categories.extend(s.get("categories") or [])
+
+    best_sense, gender = select_best_sense(raw_senses, tatoeba_examples=tat_sents)
+
+    antonyms = _extract_word_list(raw_antonyms, exclude_lower=word_lower)[:MAX_ANTONYMS]
+    synonyms = _extract_word_list(raw_synonyms, exclude_lower=word_lower)[:MAX_SYNONYMS]
+    related = _extract_word_list(raw_related, exclude_lower=word_lower)
+    if has_wf and len(related) > MAX_RELATED_WORDS:
+        related.sort(key=lambda w: zipf_frequency(w, lang_code), reverse=True)
+    related = related[:MAX_RELATED_WORDS]
+    categories = extract_clean_category_names(raw_categories)
+
+    out: Dict[str, Any] = {"word": word, "pos": pos}
+    if zipf > 0:
+        out["zipf"] = zipf
+    if pos == "noun" and gender:
+        out["gender"] = gender
+    for hk in ("plural", "feminine", "masculine", "comparative", "superlative", "principal"):
+        if hk in headline:
+            out[hk] = headline[hk]
+    if best_sense:
+        out["sense"] = best_sense
+    if inflections:
+        out["inflections"] = inflections
+    if synonyms:
+        out["synonyms"] = synonyms
+    if antonyms:
+        out["antonyms"] = antonyms
+    if related:
+        out["related"] = related
+    if categories:
+        out["categories"] = categories
+
+    return out, clean_forms, zipf, tat_attrs
+
+
+# ---------------------------------------------------------------------------
+# SQLite generation, compression, attribution, and manifest updates
+# ---------------------------------------------------------------------------
+
+
+def init_sqlite(db_path: Path) -> sqlite3.Connection:
+    if db_path.exists():
+        db_path.unlink()
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("PRAGMA page_size = 4096;")
+    conn.execute("PRAGMA journal_mode = OFF;")
+    conn.execute("PRAGMA synchronous = OFF;")
+    conn.execute("PRAGMA temp_store = MEMORY;")
+    conn.executescript(
+        """
+        CREATE TABLE meta (
+            key   TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+
+        CREATE TABLE labels (
+            scope      TEXT NOT NULL,
+            key        TEXT NOT NULL,
+            sort_order INTEGER NOT NULL,
+            label      TEXT NOT NULL,
+            native_cue TEXT,
+            PRIMARY KEY (scope, key)
+        );
+
+        CREATE TABLE lemmas (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            word       TEXT NOT NULL,
+            word_lower TEXT NOT NULL,
+            pos        TEXT NOT NULL,
+            gender     TEXT,
+            zipf       REAL NOT NULL DEFAULT 0.0,
+            entry_json TEXT NOT NULL
+        );
+
+        CREATE TABLE form_lookup (
+            surface_lower TEXT NOT NULL,
+            lemma_id      INTEGER NOT NULL
+        );
+        """
+    )
+    return conn
+
+
+def build_pack_labels(
+    lang_code: str, used_keys: Set[Tuple[str, str]]
+) -> List[Tuple[str, str, int, str, Optional[str]]]:
+    catalog = LABEL_CATALOG.get(lang_code, {})
+    rows: List[Tuple[str, str, int, str, Optional[str]]] = []
+    for scope, key in sorted(used_keys):
+        if (scope, key) in catalog:
+            sort_order, label, native_cue = catalog[(scope, key)]
+        else:
+            sort_order, label, native_cue = (999, key.replace("_", " ").title(), None)
+        rows.append((scope, key, sort_order, label, native_cue))
+    rows.sort(key=lambda r: (r[0], r[2], r[1]))
+    return rows
+
+
+def write_attribution_file(
+    dest: Path,
+    lang_code: str,
+    lang_name: str,
+    pack_version: str,
+    tatoeba_contributors: Set[str],
+    tatoeba_sentence_count: int,
+) -> None:
+    named_users = sorted(u for u in tatoeba_contributors if u and u != r"\N")
+    lines = [
+        f"# Data Attributions — {lang_name} (`{lang_code}`) Lexicon Pack v{pack_version}",
+        "",
+        "This lexical database pack is distributed under the **Creative Commons Attribution-ShareAlike 4.0 International (CC BY-SA 4.0)** license.",
+        "It incorporates and transforms data from the following open-source projects:",
+        "",
+        "## 1. Wiktionary & Kaikki.org (`wiktextract`)",
+        "- **Source:** English Wiktionary via [Kaikki.org](https://kaikki.org/dictionary/) (`wiktextract` by Tatu Ylonen).",
+        "- **License:** [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) and GFDL.",
+        "- **Attribution:** Wiktionary contributors (https://en.wiktionary.org).",
+        "",
+        "## 2. `wordfreq` Frequency Data",
+        "- **Source:** [wordfreq](https://github.com/rspeer/wordfreq) by Robyn Speer.",
+        "- **License:** Data under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/); software under Apache 2.0.",
+        "",
+        "## 3. Tatoeba Example Sentences",
+        "- **Source:** [Tatoeba Project](https://tatoeba.org) (`sentences_detailed` export).",
+        "- **License:** [CC BY 2.0 FR](https://creativecommons.org/licenses/by/2.0/fr/).",
+        f"- **Included Sentences:** {tatoeba_sentence_count:,} unique example sentences.",
+    ]
+    if named_users:
+        lines.extend(
+            [
+                f"- **Contributors ({len(named_users):,}):** "
+                + ", ".join(named_users),
+            ]
+        )
+    else:
+        lines.append("- **Contributors:** Tatoeba community contributors.")
+    lines.append("")
+    dest.write_text("\n".join(lines), encoding="utf-8")
+
+
+def compress_sqlite(sqlite_path: Path, archive_format: str) -> Path:
+    if archive_format == "gz":
+        out_path = sqlite_path.with_suffix(".sqlite.gz")
+        with open(sqlite_path, "rb") as f_in, gzip.open(
+            out_path, "wb", compresslevel=9
+        ) as f_out:
+            shutil.copyfileobj(f_in, f_out, length=1024 * 1024)
+        return out_path
+    if archive_format == "zip":
+        out_path = sqlite_path.with_suffix(".sqlite.zip")
+        with zipfile.ZipFile(
+            out_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9
+        ) as zf:
+            zf.write(sqlite_path, arcname=sqlite_path.name)
+        return out_path
+    raise ValueError(f"Unsupported archive format: {archive_format}")
+
+
+def build_language_pack(
+    lang_code: str,
+    cache_dir: Path,
+    output_dir: Path,
+    pack_version: str,
+    archive_format: str = "gz",
+    keep_sqlite: bool = False,
+    min_zipf: float = 0.0,
+    limit: Optional[int] = None,
+    use_tatoeba: bool = True,
+    base_url: Optional[str] = None,
+) -> Dict[str, Any]:
+    if lang_code not in LANGUAGES:
+        raise ValueError(
+            f"Unsupported language '{lang_code}'. Configured: {sorted(LANGUAGES)}"
+        )
+    cfg = LANGUAGES[lang_code]
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    kaikki_path = download_file(cfg["kaikki_url"], cache_dir / cfg["kaikki_filename"])
+    clean_sents: List[Tuple[int, str, str, float]] = []
+    token_to_sents: Dict[str, List[int]] = {}
+    if use_tatoeba:
+        tatoeba_path = download_file(
+            cfg["tatoeba_url"], cache_dir / cfg["tatoeba_filename"]
+        )
+        clean_sents, token_to_sents = build_tatoeba_index(tatoeba_path, lang_code)
+
+    sqlite_path = output_dir / f"lexicon_{lang_code}.sqlite"
+    conn = init_sqlite(sqlite_path)
+    cur = conn.cursor()
+
+    used_label_keys: Set[Tuple[str, str]] = set()
+    word_lower_to_ids: Dict[str, List[int]] = defaultdict(list)
+    deferred_form_of: List[Tuple[str, Set[str]]] = []
+    form_lookup_pairs: Set[Tuple[str, int]] = set()
+
+    tatoeba_used_ids: Set[int] = set()
+    tatoeba_contributors: Set[str] = set()
+    lemma_count = 0
+    skipped_low_zipf = 0
+
+    for entry in tqdm(
+        iter_kaikki_jsonl(kaikki_path, limit=limit),
+        desc=f"Building lexicon_{lang_code}",
+    ):
+        word = (entry.get("word") or "").strip()
+        if not word:
+            continue
+        word_lower = word.lower()
+
+        if is_form_of_only_entry(entry):
+            targets = extract_form_of_targets(entry)
+            if targets:
+                deferred_form_of.append((word_lower, targets))
+            continue
+
+        struct, clean_forms, zipf, tat_attrs = transform_entry(
+            entry=entry,
+            lang_code=lang_code,
+            clean_sents=clean_sents,
+            token_to_sents=token_to_sents,
+        )
+        if not struct.get("sense"):
+            continue
+        if min_zipf > 0.0 and zipf < min_zipf:
+            skipped_low_zipf += 1
+            continue
+
+        entry_json = json.dumps(struct, ensure_ascii=False, separators=(",", ":"))
+        cur.execute(
+            "INSERT INTO lemmas (word, word_lower, pos, gender, zipf, entry_json) VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                struct["word"],
+                word_lower,
+                struct["pos"],
+                struct.get("gender"),
+                zipf,
+                entry_json,
+            ),
+        )
+        lemma_id = cur.lastrowid
+        assert lemma_id is not None
+        lemma_count += 1
+        word_lower_to_ids[word_lower].append(lemma_id)
+
+        # Register reverse surface-form lookup entries from this lemma's own inflections
+        for f_obj in clean_forms:
+            surf = f_obj["form"].strip().lower()
+            if surf and surf != word_lower:
+                form_lookup_pairs.add((surf, lemma_id))
+        for hk in ("plural", "feminine", "masculine", "comparative", "superlative"):
+            val = struct.get(hk)
+            if isinstance(val, str):
+                surf = val.strip().lower()
+                if surf and surf != word_lower:
+                    form_lookup_pairs.add((surf, lemma_id))
+
+        # Track referenced self-describing label keys
+        if struct.get("pos"):
+            used_label_keys.add(("pos", struct["pos"]))
+        if struct.get("gender"):
+            used_label_keys.add(("gender", struct["gender"]))
+        for grp, slots in (struct.get("inflections") or {}).items():
+            used_label_keys.add(("group", grp))
+            for slot in slots:
+                used_label_keys.add(("slot", slot))
+
+        for sid, user in tat_attrs:
+            tatoeba_used_ids.add(sid)
+            if user:
+                tatoeba_contributors.add(user)
+
+    # Resolve standalone Kaikki `form_of` redirects into `form_lookup`
+    for surf_lower, targets in deferred_form_of:
+        for target_lower in targets:
+            for lid in word_lower_to_ids.get(target_lower, ()):
+                if surf_lower != target_lower:
+                    form_lookup_pairs.add((surf_lower, lid))
+
+    # Bulk-insert reverse lookup rows
+    cur.executemany(
+        "INSERT INTO form_lookup (surface_lower, lemma_id) VALUES (?, ?)",
+        sorted(form_lookup_pairs),
+    )
+
+    # Insert minimal self-describing `labels` rows
+    label_rows = build_pack_labels(lang_code, used_label_keys)
+    cur.executemany(
+        "INSERT INTO labels (scope, key, sort_order, label, native_cue) VALUES (?, ?, ?, ?, ?)",
+        label_rows,
+    )
+
+    # Create read-optimized indexes
+    cur.executescript(
+        """
+        CREATE INDEX idx_lemmas_word_lower ON lemmas(word_lower);
+        CREATE INDEX idx_lemmas_zipf ON lemmas(zipf DESC);
+        CREATE INDEX idx_form_lookup_surface ON form_lookup(surface_lower);
+        """
+    )
+
+    built_at = dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
+    meta_rows = [
+        ("schema_version", str(SCHEMA_VERSION)),
+        ("lang_code", lang_code),
+        ("lang_name", cfg["name"]),
+        ("native_name", cfg["native_name"]),
+        ("gloss_lang", "en"),
+        ("pack_version", pack_version),
+        ("built_at", built_at),
+        ("lemma_count", str(lemma_count)),
+        ("form_lookup_count", str(len(form_lookup_pairs))),
+        ("label_count", str(len(label_rows))),
+        ("license", "CC-BY-SA-4.0"),
+    ]
+    cur.executemany("INSERT INTO meta (key, value) VALUES (?, ?)", meta_rows)
+    conn.commit()
+
+    # Optimize for compact read-only distribution
+    conn.execute("ANALYZE;")
+    conn.execute("PRAGMA journal_mode = DELETE;")
+    conn.execute("VACUUM;")
+    conn.close()
+
+    uncompressed_bytes = sqlite_path.stat().st_size
+    archive_path = compress_sqlite(sqlite_path, archive_format)
+    compressed_bytes = archive_path.stat().st_size
+    archive_sha256 = sha256_file(archive_path)
+
+    if not keep_sqlite:
+        sqlite_path.unlink()
+
+    attr_filename = f"ATTRIBUTION_{lang_code}.md"
+    write_attribution_file(
+        dest=output_dir / attr_filename,
+        lang_code=lang_code,
+        lang_name=cfg["name"],
+        pack_version=pack_version,
+        tatoeba_contributors=tatoeba_contributors,
+        tatoeba_sentence_count=len(tatoeba_used_ids),
+    )
+
+    pack_info: Dict[str, Any] = {
+        "lang": lang_code,
+        "name": cfg["name"],
+        "nativeName": cfg["native_name"],
+        "glossLang": "en",
+        "version": pack_version,
+        "builtAt": built_at,
+        "filename": archive_path.name,
+        "format": archive_format,
+        "compressedBytes": compressed_bytes,
+        "uncompressedBytes": uncompressed_bytes,
+        "sha256": archive_sha256,
+        "lemmaCount": lemma_count,
+        "formLookupCount": len(form_lookup_pairs),
+        "labelCount": len(label_rows),
+        "tatoebaSentences": len(tatoeba_used_ids),
+        "attributionFile": attr_filename,
+        "license": "CC-BY-SA-4.0",
+    }
+    if base_url:
+        pack_info["url"] = f"{base_url.rstrip('/')}/{archive_path.name}"
+
+    print(
+        f"[{lang_code}] Built {archive_path.name}: "
+        f"{lemma_count:,} lemmas, {len(form_lookup_pairs):,} lookup forms, {len(label_rows)} labels | "
+        f"{uncompressed_bytes / 1e6:.2f} MB -> {compressed_bytes / 1e6:.2f} MB ({archive_format})"
+        + (f" (filtered {skipped_low_zipf:,} below zipf {min_zipf})" if skipped_low_zipf else "")
+    )
+    return pack_info
+
+
+def update_manifest(output_dir: Path, built_packs: Dict[str, Dict[str, Any]]) -> Path:
+    manifest_path = output_dir / "manifest.json"
+    if manifest_path.exists():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    else:
+        manifest = {"schemaVersion": SCHEMA_VERSION, "packs": {}}
+
+    manifest["schemaVersion"] = SCHEMA_VERSION
+    manifest["updatedAt"] = (
+        dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
+    )
+    manifest.setdefault("packs", {}).update(built_packs)
+
+    tmp = manifest_path.with_suffix(".json.tmp")
+    tmp.write_text(
+        json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    tmp.rename(manifest_path)
+    return manifest_path
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Build compact, self-describing SQLite lexical databases from Kaikki/Wiktionary, Tatoeba, and wordfreq."
+    )
+    parser.add_argument(
+        "--lang",
+        nargs="+",
+        choices=sorted(LANGUAGES.keys()),
+        help="Language codes to build (e.g., --lang de en es pt).",
+    )
+    parser.add_argument(
+        "--all",
+        action="store_true",
+        help="Build all configured languages.",
+    )
+    parser.add_argument(
+        "--cache-dir",
+        type=Path,
+        default=Path("data_cache"),
+        help="Directory for caching downloaded source dumps (default: data_cache).",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=Path("output"),
+        help="Directory for generated packs, manifest, and attributions (default: output).",
+    )
+    parser.add_argument(
+        "--version",
+        default=dt.datetime.now(dt.timezone.utc).strftime("%Y.%m"),
+        help="Pack version string stored in SQLite meta & manifest (default: YYYY.MM).",
+    )
+    parser.add_argument(
+        "--format",
+        choices=("gz", "zip"),
+        default="gz",
+        help="Archive format for the SQLite database (default: gz).",
+    )
+    parser.add_argument(
+        "--keep-sqlite",
+        action="store_true",
+        help="Keep the uncompressed .sqlite file alongside the compressed archive.",
+    )
+    parser.add_argument(
+        "--min-zipf",
+        type=float,
+        default=0.0,
+        help="Optional minimum summed-lemma Zipf score to include (default: 0.0 = all).",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Optional limit on raw Kaikki JSONL lines processed per language (for fast smoke tests).",
+    )
+    parser.add_argument(
+        "--no-tatoeba",
+        action="store_true",
+        help="Skip Tatoeba example sentence enrichment.",
+    )
+    parser.add_argument(
+        "--base-url",
+        default=None,
+        help="Optional base URL prefix for pack download links in manifest.json.",
+    )
+    args = parser.parse_args()
+    if not args.all and not args.lang:
+        parser.error("Specify --lang <codes...> or --all.")
+    return args
+
+
+def main() -> None:
+    args = parse_args()
+    langs = sorted(LANGUAGES.keys()) if args.all else args.lang
+    built: Dict[str, Dict[str, Any]] = {}
+    for lc in langs:
+        built[lc] = build_language_pack(
+            lang_code=lc,
+            cache_dir=args.cache_dir,
+            output_dir=args.output_dir,
+            pack_version=args.version,
+            archive_format=args.format,
+            keep_sqlite=args.keep_sqlite,
+            min_zipf=args.min_zipf,
+            limit=args.limit,
+            use_tatoeba=not args.no_tatoeba,
+            base_url=args.base_url,
+        )
+    manifest_path = update_manifest(args.output_dir, built)
+    print(f"\nUpdated manifest: {manifest_path}")
+
+
+if __name__ == "__main__":
+    main()
