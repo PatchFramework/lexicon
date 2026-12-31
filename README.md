@@ -49,12 +49,16 @@ mobile, or NLP pipelines.
 Out-of-the-box configurations in [`lexicon_config.py`](./lexicon_config.py) (all
 using the English Wiktionary edition for uniform English glosses):
 
-| Code | Language   | Native Name | Approximate Lemmas | Raw Kaikki JSONL | Estimated `.sqlite.gz` |
-| :--- | :--------- | :---------- | -----------------: | ---------------: | ---------------------: |
-| `de` | German     | Deutsch     |           ~103,000 |          ~1.0 GB |               ~9–12 MB |
-| `en` | English    | English     |           ~962,000 |          ~3.2 GB |              ~65–80 MB |
-| `es` | Spanish    | Español     |           ~124,000 |          ~1.0 GB |               ~8–11 MB |
-| `pt` | Portuguese | Português   |            ~88,000 |          ~570 MB |                ~6–9 MB |
+| Code | Language   | Native Name | Approximate Lemmas | Raw Kaikki `.jsonl.gz` | Notes |
+| :--- | :--------- | :---------- | -----------------: | ---------------------: | :---- |
+| `de` | German     | Deutsch     |           ~103,000 |                 ~99 MB | Gender, noun cases, verb conjugations |
+| `en` | English    | English     |           ~961,000 |                ~534 MB | Full English lexicon |
+| `es` | Spanish    | Español     |           ~124,000 |                ~103 MB | Gender, full Romance verb & adj inflections |
+| `fr` | French     | Français    |           ~103,000 |                 ~59 MB | Gender, verb conjugations, adj agreement, IPA-form filtering |
+| `it` | Italian    | Italiano    |           ~139,000 |                 ~77 MB | Gender, editorial stress-accent normalization, `compound_of` pruning |
+| `ja` | Japanese   | 日本語      |           ~120,000 |                 ~49 MB | Kana `reading`, Hepburn `romanization`, modern verb/adj conjugations, MeCab tokenization |
+| `pt` | Portuguese | Português   |            ~88,000 |                 ~60 MB | Gender, personal infinitive & Romance inflections |
+| `zh` | Chinese    | 中文        |           ~162,000 |                ~156 MB | Standard Mandarin Pinyin `reading`, `simplified`/`traditional` links, jieba tokenization |
 
 Adding another language requires only adding its Kaikki + Tatoeba URLs to
 `LANGUAGES` and its source-language grammatical display names to `LABEL_CATALOG`
@@ -308,7 +312,7 @@ python build_lexicon.py --lang de --limit 10000 --keep-sqlite
 
 | Flag                   | Default      | Description                                                                 |
 | :--------------------- | :----------- | :-------------------------------------------------------------------------- |
-| `--lang <code>...`     | —            | One or more language codes to build (`de`, `en`, `es`, `pt`).               |
+| `--lang <code>...`     | —            | One or more language codes to build (`de`, `en`, `es`, `fr`, `it`, `ja`, `pt`, `zh`). |
 | `--all`                | `false`      | Build all languages configured in `lexicon_config.py`.                      |
 | `--cache-dir <path>`   | `data_cache` | Directory for cached Kaikki/Tatoeba downloads.                              |
 | `--output-dir <path>`  | `output`     | Output directory for archives, attributions, and `manifest.json`.           |
