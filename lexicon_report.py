@@ -24,10 +24,7 @@ TOP_LEVEL_FIELD_ORDER: Tuple[str, ...] = (
     "word",
     "pos",
     "zipf",
-    "reading",
-    "romanization",
-    "simplified",
-    "traditional",
+    "scripts",
     "gender",
     "plural",
     "feminine",
@@ -653,7 +650,13 @@ def _render_language_section(
             f"| **Self-describing `labels` rows** | **{labels['count']:,}** | "
             f"{_fmt_kb(labels['bytes'])} "
             f"(`pos`: {labels['byScope'].get('pos', 0)}, `gender`: {labels['byScope'].get('gender', 0)}, "
-            f"`group`: {labels['byScope'].get('group', 0)}, `slot`: {labels['byScope'].get('slot', 0)}) |",
+            f"`group`: {labels['byScope'].get('group', 0)}, `slot`: {labels['byScope'].get('slot', 0)}"
+            + (
+                f", `script`: {labels['byScope']['script']}"
+                if labels["byScope"].get("script")
+                else ""
+            )
+            + ") |",
             "",
             "| Reduction Stage | Size | vs. Raw All JSON | Notes |",
             "| :--- | ---: | ---: | :--- |",
