@@ -19,10 +19,11 @@ mobile, or NLP pipelines.
   JSONL dump shrinks to **~8–10 MB `.sqlite.gz`** while preserving definitions,
   canonical inflections, examples, relations, categories, and frequency scores.
 - **Structured 2-Layer Grammatical Schema:** Promotes headline attributes
-  (`gender`, `plural`, `comparative`, `superlative`, `principal`) to top-level
-  keys and groups inflections hierarchically by tense/mood/case
+  (`gender`, `plural`, `comparative`, `superlative`, `principal`, and optional
+  multi-script `scripts`) to top-level keys and groups inflections
+  hierarchically by tense/mood/case
   (`inflections: { group -> { slot -> surface } }`) instead of repeating flat
-  tag arrays.
+  tag arrays. Single-script languages omit `scripts` completely.
 - **Self-Describing Metadata (`labels` table):** Every SQLite database ships a
   tiny (~2–5 KB) `labels` table containing source-language display labels,
   native grammatical cues (e.g., `der`/`die`/`das`, `ich`/`du`, `yo`/`tú`,
@@ -51,14 +52,19 @@ using the English Wiktionary edition for uniform English glosses):
 
 | Code | Language   | Native Name | Approximate Lemmas | Raw Kaikki `.jsonl.gz` | Notes |
 | :--- | :--------- | :---------- | -----------------: | ---------------------: | :---- |
+| `da` | Danish     | Dansk       |            ~27,000 |                 ~12 MB | Common/neuter gender, def/indef & genitive declensions, active/passive verbs |
 | `de` | German     | Deutsch     |           ~103,000 |                 ~99 MB | Gender, noun cases, verb conjugations |
 | `en` | English    | English     |           ~961,000 |                ~534 MB | Full English lexicon |
 | `es` | Spanish    | Español     |           ~124,000 |                ~103 MB | Gender, full Romance verb & adj inflections |
 | `fr` | French     | Français    |           ~103,000 |                 ~59 MB | Gender, verb conjugations, adj agreement, IPA-form filtering |
 | `it` | Italian    | Italiano    |           ~139,000 |                 ~77 MB | Gender, editorial stress-accent normalization, `compound_of` pruning |
-| `ja` | Japanese   | 日本語      |           ~120,000 |                 ~49 MB | Kana `reading`, Hepburn `romanization`, modern verb/adj conjugations, MeCab tokenization |
+| `ja` | Japanese   | 日本語      |           ~112,000 |                 ~49 MB | `scripts` (`kana`, `latn`), modern verb/adj conjugations, MeCab tokenization |
+| `ko` | Korean     | 한국어      |            ~43,000 |                 ~22 MB | `scripts` (`latn`, `hanja`), speech-level conjugations, MeCab-ko tokenization |
+| `nl` | Dutch      | Nederlands  |            ~74,000 |                 ~31 MB | Gender, verb conjugations (`ik`/`jij`/`hij`/`wij`), `-e` adjective inflection |
 | `pt` | Portuguese | Português   |            ~88,000 |                 ~60 MB | Gender, personal infinitive & Romance inflections |
-| `zh` | Chinese    | 中文        |           ~162,000 |                ~156 MB | Standard Mandarin Pinyin `reading`, `simplified`/`traditional` links, jieba tokenization |
+| `sv` | Swedish    | Svenska     |            ~63,000 |                 ~34 MB | Common/neuter gender, def/indef declensions, supine & active/passive verbs |
+| `tr` | Turkish    | Türkçe      |            ~29,000 |                 ~38 MB | 6-case noun declensions (possessive bloat pruned), 9-tense normalized verb paradigms |
+| `zh` | Chinese    | 中文        |           ~162,000 |                ~156 MB | `scripts` (`pinyin`, `hans`, `hant`), jieba tokenization |
 
 Adding another language requires only adding its Kaikki + Tatoeba URLs to
 `LANGUAGES` and its source-language grammatical display names to `LABEL_CATALOG`
@@ -158,10 +164,10 @@ CREATE TABLE meta (
 
 -- Self-describing display labels in the pack's own language (only referenced keys are stored)
 CREATE TABLE labels (
-    scope      TEXT NOT NULL,     -- 'gender' | 'pos' | 'group' | 'slot'
-    key        TEXT NOT NULL,     -- e.g. 'n', 'pres_ind', '1s', 'gen'
+    scope      TEXT NOT NULL,     -- 'gender' | 'pos' | 'group' | 'slot' | 'script'
+    key        TEXT NOT NULL,     -- e.g. 'n', 'pres_ind', '1s', 'gen', 'kana', 'hans'
     sort_order INTEGER NOT NULL,  -- canonical display order
-    label      TEXT NOT NULL,     -- e.g. 'Neutrum', 'Präsens', 'Genitiv'
+    label      TEXT NOT NULL,     -- e.g. 'Neutrum', 'Präsens', 'Genitiv', 'かな', '简体'
     native_cue TEXT,              -- e.g. 'das', 'ich', 'yo', 'eu' (nullable)
     PRIMARY KEY (scope, key)
 );
@@ -312,7 +318,7 @@ python build_lexicon.py --lang de --limit 10000 --keep-sqlite
 
 | Flag                   | Default      | Description                                                                 |
 | :--------------------- | :----------- | :-------------------------------------------------------------------------- |
-| `--lang <code>...`     | —            | One or more language codes to build (`de`, `en`, `es`, `fr`, `it`, `ja`, `pt`, `zh`). |
+| `--lang <code>...`     | —            | One or more language codes to build (`da`, `de`, `en`, `es`, `fr`, `it`, `ja`, `ko`, `nl`, `pt`, `sv`, `tr`, `zh`). |
 | `--all`                | `false`      | Build all languages configured in `lexicon_config.py`.                      |
 | `--cache-dir <path>`   | `data_cache` | Directory for cached Kaikki/Tatoeba downloads.                              |
 | `--output-dir <path>`  | `output`     | Output directory for archives, attributions, and `manifest.json`.           |
