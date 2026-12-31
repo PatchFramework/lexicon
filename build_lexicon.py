@@ -35,16 +35,19 @@ from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 import requests
 from tqdm import tqdm
-from wordfreq import available_languages, word_frequency, zipf_frequency
+from wordfreq import available_languages, tokenize as wf_tokenize, word_frequency, zipf_frequency
 
 from lexicon_config import (
     ADJ_EXCLUDED_GRID_TAGS,
+    BARE_ARTICLES,
     CASE_GENDER_NUMBER_TAGS,
     CATEGORY_BLOCKLIST_SUBSTRINGS,
     EXCLUDED_FORM_PREFIXES,
     EXCLUDED_FORM_TAGS,
     GENDER_TAG_MAP,
     HEAVY_PENALTY_SENSE_TAGS,
+    ITALIAN_UNACCENTED_MONOSYLLABLES,
+    JA_EXCLUDED_STEM_TAGS,
     LABEL_CATALOG,
     LANGUAGES,
     MAX_ANTONYMS,
@@ -56,6 +59,7 @@ from lexicon_config import (
     REGISTER_TAGS,
     SCHEMA_VERSION,
     SENSE_TAG_STRIP,
+    ZH_NON_MANDARIN_TAGS,
     zipf_to_cefr,
 )
 from lexicon_report import LanguageStatsCollector, write_build_report
@@ -64,11 +68,10 @@ LANG_PREFIX_RE = re.compile(r"^[a-z]{2,3}:", re.IGNORECASE)
 WORD_TOKEN_RE = re.compile(r"[^\W\d_]+(?:['’-][^\W\d_]+)*", re.UNICODE)
 AVAILABLE_WORDFREQ_LANGS: frozenset[str] = frozenset(available_languages())
 PLACEHOLDER_FORMS: frozenset[str] = frozenset({"-", "—", "–", "―", "−", "none", "n/a", "?"})
-BARE_ARTICLES: frozenset[str] = frozenset(
-    {"der", "die", "das", "den", "dem", "des", "ein", "eine", "einen", "einem", "einer", "eines",
-     "el", "la", "los", "las", "un", "una", "unos", "unas",
-     "o", "a", "os", "as", "um", "uma", "uns", "umas", "the"}
-)
+IT_ACCENT_TRANS = str.maketrans("àèéìíòóùúÀÈÉÌÍÒÓÙÚ", "aeeiioouuAEEIIOOUU")
+IPA_CHARS: frozenset[str] = frozenset("ʁɛɔɑɲʃʒəːɥŋɡʔ‿\u0303")
+JA_PURE_KANA_RE = re.compile(r"^[ぁ-ゖァ-ヺー・]+$")
+ZH_PINYIN_NUM_PAREN_RE = re.compile(r"\s*\([^)]*[¹²³⁴⁵0-9][^)]*\)")
 
 
 # ---------------------------------------------------------------------------
@@ -132,6 +135,16 @@ def sha256_file(path: Path) -> str:
 # ---------------------------------------------------------------------------
 
 
+def tokenize_sentence(text: str, lang_code: str) -> List[str]:
+    """Tokenizes a sentence, using wordfreq's CJK tokenizer for non-spaced scripts."""
+    if (
+        LANGUAGES.get(lang_code, {}).get("use_wordfreq_tokenize")
+        and lang_code in AVAILABLE_WORDFREQ_LANGS
+    ):
+        return wf_tokenize(text, lang_code)
+    return WORD_TOKEN_RE.findall(text)
+
+
 def build_tatoeba_index(
     bz2_path: Path,
     lang_code: str,
@@ -156,7 +169,7 @@ def build_tatoeba_index(
             sid = int(parts[0])
             text = " ".join(parts[2].split()).strip()
             user = parts[3].strip()
-            tokens = WORD_TOKEN_RE.findall(text)
+            tokens = tokenize_sentence(text, lang_code)
             if 4 <= len(tokens) <= 14 and len(text) <= 110:
                 if has_wf:
                     avg_zipf = sum(zipf_frequency(t, lang_code) for t in tokens) / len(
@@ -170,7 +183,7 @@ def build_tatoeba_index(
 
     token_to_sents: Dict[str, List[int]] = defaultdict(list)
     for idx, (_, text, _, _) in enumerate(clean_sents):
-        for tok in set(t.lower() for t in WORD_TOKEN_RE.findall(text)):
+        for tok in set(t.lower() for t in tokenize_sentence(text, lang_code)):
             if len(token_to_sents[tok]) < max_per_token:
                 token_to_sents[tok].append(idx)
 
@@ -270,6 +283,24 @@ def is_form_of_only_entry(entry: Dict[str, Any]) -> bool:
     return all(bool(s.get("form_of")) for s in senses)
 
 
+def is_compound_of_only_entry(entry: Dict[str, Any]) -> bool:
+    senses = entry.get("senses") or []
+    if not senses:
+        return False
+    return all(bool(s.get("compound_of")) for s in senses)
+
+
+def is_non_mandarin_only_entry(entry: Dict[str, Any]) -> bool:
+    glossed = [s for s in (entry.get("senses") or []) if s.get("glosses")]
+    if not glossed:
+        return False
+    return all(
+        bool(set(s.get("tags") or []) & ZH_NON_MANDARIN_TAGS)
+        and "Mandarin" not in (s.get("tags") or [])
+        for s in glossed
+    )
+
+
 def extract_form_of_targets(entry: Dict[str, Any]) -> Set[str]:
     targets: Set[str] = set()
     for s in entry.get("senses") or []:
@@ -281,21 +312,214 @@ def extract_form_of_targets(entry: Dict[str, Any]) -> Set[str]:
     return targets
 
 
-def _is_excluded_form_tags(tset: Set[str]) -> bool:
+def extract_compound_of_targets(entry: Dict[str, Any]) -> Set[str]:
+    targets: Set[str] = set()
+    for s in entry.get("senses") or []:
+        for co in s.get("compound_of") or []:
+            w = co.get("word", "") if isinstance(co, dict) else str(co)
+            w = w.strip().lower()
+            if w:
+                targets.add(w)
+    return targets
+
+
+def extract_redirect_targets(entry: Dict[str, Any]) -> Set[str]:
+    targets: Set[str] = set()
+    for r in entry.get("redirects") or []:
+        w = str(r).strip().lower()
+        if w:
+            targets.add(w)
+    return targets
+
+
+def strip_italian_editorial_accents(text: str) -> str:
+    """
+    Removes Wiktionary pronunciation-guide stress accents from Italian inflected
+    forms (e.g. 'parlàre' -> 'parlare', 'pàrlo' -> 'parlo', 'fù' -> 'fu') while
+    preserving genuine final orthographic accents ('parlò', 'parlerò', 'è', 'dà').
+    """
+    tokens = text.split(" ")
+    cleaned: List[str] = []
+    for tok in tokens:
+        if not tok:
+            continue
+        low = tok.lower()
+        if low in ITALIAN_UNACCENTED_MONOSYLLABLES:
+            repl = ITALIAN_UNACCENTED_MONOSYLLABLES[low]
+            cleaned.append(repl.capitalize() if tok[0].isupper() else repl)
+            continue
+        if len(tok) > 1:
+            tok = tok[:-1].translate(IT_ACCENT_TRANS) + tok[-1]
+        cleaned.append(tok)
+    return " ".join(cleaned)
+
+
+def _is_ipa_string(text: str) -> bool:
+    if (text.startswith("/") and text.endswith("/")) or (
+        text.startswith("[") and text.endswith("]")
+    ):
+        return True
+    return any(ch in IPA_CHARS for ch in text)
+
+
+def extract_ja_reading_and_romanization(
+    entry: Dict[str, Any],
+) -> Tuple[Optional[str], Optional[str]]:
+    """
+    Extracts the primary Japanese kana reading (from canonical ruby annotations
+    with fallback to pure-kana sounds) and primary Hepburn romanization.
+    """
+    word = (entry.get("word") or "").strip()
+    pos = (entry.get("pos") or "").strip()
+    reading: Optional[str] = None
+    romanization: Optional[str] = None
+
+    for fo in entry.get("forms") or []:
+        tags = fo.get("tags") or []
+        if reading is None and "canonical" in tags and fo.get("ruby"):
+            form = (fo.get("form") or "").strip()
+            pos_idx = 0
+            chunks: List[str] = []
+            ok = True
+            for pair in fo["ruby"]:
+                if not isinstance(pair, (list, tuple)) or len(pair) < 2:
+                    ok = False
+                    break
+                base, rt = pair[0], pair[1]
+                found = form.find(base, pos_idx)
+                if found == -1:
+                    ok = False
+                    break
+                chunks.append(form[pos_idx:found])
+                chunks.append(rt)
+                pos_idx = found + len(base)
+            if ok:
+                chunks.append(form[pos_idx:])
+                cand = "".join(chunks).strip()
+                if cand:
+                    reading = cand
+        if (
+            romanization is None
+            and pos != "character"
+            and "romanization" in tags
+        ):
+            r_str = (fo.get("form") or "").strip()
+            if (
+                r_str
+                and "kanji" not in r_str.lower()
+                and r_str.lower() != word.lower()
+            ):
+                romanization = r_str
+
+    if reading is None:
+        for so in entry.get("sounds") or []:
+            other = (so.get("other") or "").strip()
+            if other and JA_PURE_KANA_RE.match(other):
+                reading = other
+                break
+
+    if reading == word:
+        reading = None
+    return reading, romanization
+
+
+def extract_zh_pinyin(entry: Dict[str, Any]) -> Optional[str]:
+    """Extracts the primary Standard Mandarin Pinyin reading from Chinese sounds[]."""
+    for so in entry.get("sounds") or []:
+        st = set(so.get("tags") or [])
+        if (
+            "Mandarin" in st
+            and "Pinyin" in st
+            and (
+                "Standard" in st
+                or "Standard-Chinese" in st
+                or st == {"Mandarin", "Pinyin"}
+            )
+        ):
+            zp = (so.get("zh_pron") or "").strip()
+            if zp:
+                cleaned = ZH_PINYIN_NUM_PAREN_RE.sub("", zp).strip()
+                if cleaned:
+                    return cleaned
+    return None
+
+
+def _is_excluded_form_tags(
+    tset: frozenset, lang_code: str = "", pos: str = ""
+) -> bool:
+    # In Japanese verbs, `['colloquial', 'imperative']` is the standard modern spoken imperative
+    if (
+        lang_code == "ja"
+        and pos == "verb"
+        and tset == frozenset({"colloquial", "imperative"})
+    ):
+        return False
     if tset & EXCLUDED_FORM_TAGS:
         return True
     return any(t.startswith(EXCLUDED_FORM_PREFIXES) for t in tset)
 
 
-def filter_forms(raw_forms: Iterable[Dict[str, Any]], pos: str) -> List[Dict[str, Any]]:
+def filter_forms(
+    raw_forms: Iterable[Dict[str, Any]],
+    pos: str,
+    lang_code: str = "",
+) -> List[Dict[str, Any]]:
+    cfg = LANGUAGES.get(lang_code, {})
+    skip_templates: Set[str] = set(cfg.get("skip_inflection_templates") or ())
+    strip_it_accents = bool(cfg.get("strip_editorial_accents"))
+
     candidates: List[Tuple[str, List[str], frozenset]] = []
     seen: Set[Tuple[str, frozenset]] = set()
+    ja_seen_conj_tsets: Set[frozenset] = set()
+    current_template: Optional[str] = None
 
     for f_obj in raw_forms or []:
         tags = [t for t in (f_obj.get("tags") or []) if t]
         tset = frozenset(tags)
-        if _is_excluded_form_tags(tset) or "canonical" in tset:
+        form_str = (f_obj.get("form") or "").strip()
+
+        if "table-tags" in tset:
+            current_template = None
             continue
+        if "inflection-template" in tset:
+            current_template = form_str
+            continue
+        if current_template and current_template in skip_templates:
+            continue
+        if not tags:
+            continue
+        if _is_excluded_form_tags(tset, lang_code=lang_code, pos=pos) or "canonical" in tset:
+            continue
+        if not form_str or form_str.lower() in PLACEHOLDER_FORMS:
+            continue
+        if _is_ipa_string(form_str):
+            continue
+
+        if lang_code == "ja":
+            if "romanization" in tset or "shinjitai" in tset or (tset & JA_EXCLUDED_STEM_TAGS):
+                continue
+            if tset in (
+                frozenset({"hypothetical"}),
+                frozenset({"hypothetical", "stem"}),
+                frozenset({"continuative", "stem"}),
+                frozenset({"imperative", "stem"}),
+            ):
+                continue
+            src = f_obj.get("source")
+            if src in ("conjugation", "inflection"):
+                # Skip romaji triplicates inside Japanese conjugation/inflection tables
+                if form_str.isascii() or all(
+                    ord(ch) < 0x0300 for ch in form_str if not ch.isspace()
+                ):
+                    continue
+                # Keep only the primary (first) script form per tag combination
+                if tset in ja_seen_conj_tsets:
+                    continue
+                ja_seen_conj_tsets.add(tset)
+        elif lang_code == "zh":
+            if "romanization" in tset or (tset & ZH_NON_MANDARIN_TAGS):
+                continue
+
         if pos == "adj":
             if tset & ADJ_EXCLUDED_GRID_TAGS:
                 continue
@@ -303,9 +527,10 @@ def filter_forms(raw_forms: Iterable[Dict[str, Any]], pos: str) -> List[Dict[str
                 tset & CASE_GENDER_NUMBER_TAGS
             ):
                 continue
-        form_str = (f_obj.get("form") or "").strip()
-        if not form_str or form_str.lower() in PLACEHOLDER_FORMS:
-            continue
+
+        if strip_it_accents:
+            form_str = strip_italian_editorial_accents(form_str)
+
         # Guard against malformed Wiktionary article-split rows (e.g. 'der'/'die' attached to 'CIA')
         if pos in ("noun", "name") and form_str.lower() in BARE_ARTICLES:
             continue
@@ -321,7 +546,10 @@ def filter_forms(raw_forms: Iterable[Dict[str, Any]], pos: str) -> List[Dict[str
 
     clean_forms: List[Dict[str, Any]] = []
     for form_str, tags, tset in candidates:
-        if tset and any(tset < other for other in by_form[form_str]):
+        if tset and any(
+            tset < other and ("negative" in tset) == ("negative" in other)
+            for other in by_form[form_str]
+        ):
             continue
         item: Dict[str, Any] = {"form": form_str}
         if tags:
@@ -349,12 +577,13 @@ def structure_forms(
     clean_forms: List[Dict[str, Any]],
     pos: str,
     word: str,
+    lang_code: str = "",
     unmapped_out: Optional[List[Tuple[str, Tuple[str, ...]]]] = None,
 ) -> Tuple[Dict[str, Any], Dict[str, Dict[str, str]]]:
     """
     Converts flat `clean_forms` into:
       - `headline`: promoted top-level keys (`plural`, `comparative`, `superlative`,
-        `principal`, `feminine`, `masculine`)
+        `principal`, `feminine`, `masculine`, `simplified`, `traditional`, `counter`)
       - `inflections`: grouped `{group_key: {slot_key: surface_form}}`
     """
     headline: Dict[str, Any] = {}
@@ -373,12 +602,98 @@ def structure_forms(
         tags = f_obj.get("tags") or []
         tset = set(tags)
 
+        # Chinese script counterparts (Simplified / Traditional)
+        if "Simplified-Chinese" in tset:
+            if form != word and "simplified" not in headline:
+                headline["simplified"] = form
+            continue
+        if "Traditional-Chinese" in tset:
+            if form != word and "traditional" not in headline:
+                headline["traditional"] = form
+            continue
+
+        # Japanese noun counter
+        if lang_code == "ja" and "counter" in tset:
+            if "counter" not in headline:
+                headline["counter"] = form
+            continue
+
         if "comparative" in tset and "comparative" not in headline:
             headline["comparative"] = form
             continue
         if "superlative" in tset and "superlative" not in headline:
             headline["superlative"] = form
             continue
+
+        # Japanese verbs and adjectives
+        if lang_code == "ja":
+            if pos == "verb":
+                if "formal" in tset:
+                    _put("ja_basic", "polite", form)
+                elif "perfective" in tset or "past" in tset:
+                    _put("ja_basic", "past", form)
+                elif "continuative" in tset and "negative" in tset:
+                    _put("ja_basic", "neg_cont", form)
+                elif "negative" in tset:
+                    _put("ja_basic", "negative", form)
+                elif "conjunctive" in tset:
+                    _put("ja_basic", "te", form)
+                elif "continuative" in tset or "stem" in tset:
+                    _put("ja_basic", "stem", form)
+                elif "potential" in tset:
+                    _put("ja_voice", "potential", form)
+                elif "passive" in tset:
+                    _put("ja_voice", "passive", form)
+                elif "causative" in tset:
+                    _put("ja_voice", "causative", form)
+                elif "volitional" in tset:
+                    _put("ja_voice", "volitional", form)
+                elif "conditional" in tset:
+                    _put("ja_voice", "conditional", form)
+                elif "imperative" in tset:
+                    _put("ja_voice", "imperative", form)
+                else:
+                    _record_unmapped(form, tags)
+                continue
+
+            if pos == "adj":
+                if "formal" in tset:
+                    if "negative" in tset and "past" in tset:
+                        _put("ja_polite", "neg_past", form)
+                    elif "negative" in tset:
+                        _put("ja_polite", "neg", form)
+                    elif "past" in tset:
+                        _put("ja_polite", "past", form)
+                    else:
+                        _put("ja_polite", "pres", form)
+                elif "informal" in tset:
+                    if "negative" in tset and "past" in tset:
+                        _put("ja_plain", "neg_past", form)
+                    elif "negative" in tset:
+                        _put("ja_plain", "neg", form)
+                    elif "past" in tset:
+                        _put("ja_plain", "past", form)
+                    else:
+                        _record_unmapped(form, tags)
+                elif "conjunctive" in tset:
+                    _put("ja_adj_other", "te", form)
+                elif "conditional" in tset and "past" in tset:
+                    _put("ja_adj_other", "cond_past", form)
+                elif "conditional" in tset:
+                    _put("ja_adj_other", "cond", form)
+                elif "adverbial" in tset:
+                    _put("ja_adj_other", "adv", form)
+                elif "adnominal" in tset:
+                    _put("ja_adj_other", "adnom", form)
+                elif "volitional" in tset:
+                    _put("ja_adj_other", "vol", form)
+                elif "noun-from-adj" in tset:
+                    _put("ja_adj_other", "noun", form)
+                elif "past" in tset:
+                    _put("ja_plain", "past", form)
+                else:
+                    _record_unmapped(form, tags)
+                continue
 
         if pos == "verb":
             pslot = _extract_person_slot(tset)
@@ -389,9 +704,6 @@ def structure_forms(
                 else:
                     _put("non_finite", "inf", form)
                 continue
-            if "gerund" in tset:
-                _put("non_finite", "ger", form)
-                continue
             if "participle" in tset:
                 if "present" in tset:
                     _put("non_finite", "part_pres", form)
@@ -400,6 +712,9 @@ def structure_forms(
                     if not (tset & {"feminine", "plural"}):
                         _put("non_finite", "part_past", form)
                     continue
+            if "gerund" in tset:
+                _put("non_finite", "ger", form)
+                continue
 
             if "imperative" in tset:
                 grp = "imp_neg" if "negative" in tset else "imp"
@@ -486,6 +801,9 @@ def structure_forms(
             continue
 
         if pos == "adj":
+            if "before-vowel" in tset:
+                _put("adj_forms", "m_prevocalic", form)
+                continue
             if "feminine" in tset and "plural" in tset:
                 _put("adj_forms", "fp", form)
                 continue
@@ -506,20 +824,28 @@ def structure_forms(
         _record_unmapped(form, tags)
 
     if pos == "verb":
-        p1 = inflections.get("pres_ind", {}).get("3s") or inflections.get(
-            "pres_ind", {}
-        ).get("1s")
-        p2 = (
-            inflections.get("past_ind", {}).get("3s")
-            or inflections.get("past_ind", {}).get("base")
-            or inflections.get("pret_ind", {}).get("1s")
-        )
-        p3 = (
-            inflections.get("non_finite", {}).get("part_past")
-            or inflections.get("non_finite", {}).get("ger")
-            or inflections.get("non_finite", {}).get("part_pres")
-        )
-        parts = [p for p in (p1, p2, p3) if p and p.lower() != word.lower()]
+        if lang_code == "ja":
+            jb = inflections.get("ja_basic", {})
+            parts = [
+                p
+                for p in (jb.get("polite"), jb.get("past"), jb.get("te"))
+                if p and p.lower() != word.lower()
+            ]
+        else:
+            p1 = inflections.get("pres_ind", {}).get("3s") or inflections.get(
+                "pres_ind", {}
+            ).get("1s")
+            p2 = (
+                inflections.get("past_ind", {}).get("3s")
+                or inflections.get("past_ind", {}).get("base")
+                or inflections.get("pret_ind", {}).get("1s")
+            )
+            p3 = (
+                inflections.get("non_finite", {}).get("part_past")
+                or inflections.get("non_finite", {}).get("ger")
+                or inflections.get("non_finite", {}).get("part_pres")
+            )
+            parts = [p for p in (p1, p2, p3) if p and p.lower() != word.lower()]
         if parts:
             headline["principal"] = list(dict.fromkeys(parts))
 
@@ -555,7 +881,7 @@ def _extract_word_list(
     for item in items or []:
         w = item.get("word", "") if isinstance(item, dict) else str(item)
         w = w.strip()
-        if not w:
+        if not w or w.startswith(("For pronunciation", "Alternative spelling", "[", "【")):
             continue
         wl = w.lower()
         if exclude_lower and wl == exclude_lower:
@@ -572,10 +898,14 @@ def compute_summed_lemma_zipf(
     """
     Computes total lexeme Zipf frequency by summing linear probabilities across
     the deduplicated set `{lemma} U {canonical inflected surface forms}` and
-    converting back via log10(total_prob * 1e9).
+    converting back via log10(total_prob * 1e9). For languages where wordfreq
+    already merges script variants (e.g. zh), uses the lemma probability directly.
     """
     if lang_code not in AVAILABLE_WORDFREQ_LANGS:
         return 0.0
+    if not LANGUAGES.get(lang_code, {}).get("sum_form_zipf", True):
+        z = zipf_frequency(word, lang_code)
+        return round(z, 2) if z > 0 else 0.0
     surface_forms = {word.lower()}
     for f_obj in clean_forms:
         f_str = f_obj.get("form", "").strip()
@@ -589,6 +919,7 @@ def select_best_sense(
     raw_senses: Iterable[Dict[str, Any]],
     tatoeba_examples: Optional[List[str]] = None,
     meta_out: Optional[Dict[str, Any]] = None,
+    lang_code: str = "",
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     scored: List[Tuple[float, int, Dict[str, Any], Optional[str], List[str]]] = []
     use_tatoeba = bool(tatoeba_examples)
@@ -611,6 +942,12 @@ def select_best_sense(
         if tset & HEAVY_PENALTY_SENSE_TAGS:
             score -= 100.0
         if tset & MODERATE_PENALTY_SENSE_TAGS:
+            score -= 30.0
+        if (
+            lang_code == "zh"
+            and (tset & ZH_NON_MANDARIN_TAGS)
+            and "Mandarin" not in tset
+        ):
             score -= 30.0
         if glosses[0].lower().startswith(META_GLOSS_PREFIXES):
             score -= 20.0
@@ -691,15 +1028,24 @@ def transform_entry(
     pos = (entry.get("pos") or "").strip()
     has_wf = lang_code in AVAILABLE_WORDFREQ_LANGS
 
+    cfg = LANGUAGES.get(lang_code, {})
     raw_forms = entry.get("forms") or []
-    clean_forms = filter_forms(raw_forms, pos=pos)
+    clean_forms = filter_forms(raw_forms, pos=pos, lang_code=lang_code)
     zipf = compute_summed_lemma_zipf(word, clean_forms, lang_code)
     unmapped_forms: Optional[List[Tuple[str, Tuple[str, ...]]]] = (
         [] if diagnostics_out is not None else None
     )
     headline, inflections = structure_forms(
-        clean_forms, pos=pos, word=word, unmapped_out=unmapped_forms
+        clean_forms, pos=pos, word=word, lang_code=lang_code, unmapped_out=unmapped_forms
     )
+
+    reading: Optional[str] = None
+    romanization: Optional[str] = None
+    reading_mode = cfg.get("extract_reading")
+    if reading_mode == "ja_kana":
+        reading, romanization = extract_ja_reading_and_romanization(entry)
+    elif reading_mode == "zh_pinyin":
+        reading = extract_zh_pinyin(entry)
 
     tat_sents, tat_attrs = select_tatoeba_examples(
         word=word,
@@ -731,7 +1077,10 @@ def transform_entry(
 
     sense_meta: Optional[Dict[str, Any]] = {} if diagnostics_out is not None else None
     best_sense, gender = select_best_sense(
-        raw_senses, tatoeba_examples=tat_sents, meta_out=sense_meta
+        raw_senses,
+        tatoeba_examples=tat_sents,
+        meta_out=sense_meta,
+        lang_code=lang_code,
     )
 
     if diagnostics_out is not None:
@@ -755,9 +1104,27 @@ def transform_entry(
     out: Dict[str, Any] = {"word": word, "pos": pos}
     if zipf > 0:
         out["zipf"] = zipf
-    if pos == "noun" and gender:
+    if reading:
+        out["reading"] = reading
+    if romanization:
+        out["romanization"] = romanization
+    if (
+        pos == "noun"
+        and gender
+        and ("gender", gender) in LABEL_CATALOG.get(lang_code, {})
+    ):
         out["gender"] = gender
-    for hk in ("plural", "feminine", "masculine", "comparative", "superlative", "principal"):
+    for hk in (
+        "simplified",
+        "traditional",
+        "plural",
+        "feminine",
+        "masculine",
+        "comparative",
+        "superlative",
+        "principal",
+        "counter",
+    ):
         if hk in headline:
             out[hk] = headline[hk]
     if best_sense:
@@ -972,6 +1339,10 @@ def build_language_pack(
     lemma_count = 0
     skipped_low_zipf = 0
 
+    skip_pos: Set[str] = set(cfg.get("skip_pos") or ())
+    skip_compound_only = bool(cfg.get("skip_compound_of_only"))
+    exclude_non_mandarin = bool(cfg.get("exclude_non_mandarin_only"))
+
     for entry, raw_bytes in tqdm(
         iter_kaikki_jsonl_with_sizes(kaikki_path, limit=limit),
         desc=f"Building lexicon_{lang_code}",
@@ -982,10 +1353,38 @@ def build_language_pack(
             collector.skipped_empty_word += 1
             continue
         word_lower = word.lower()
+        pos = (entry.get("pos") or "").strip()
+
+        if pos in skip_pos:
+            collector.form_of_only_entries += 1
+            targets = extract_redirect_targets(entry)
+            if targets:
+                deferred_form_of.append((word_lower, targets))
+            continue
 
         if is_form_of_only_entry(entry):
             collector.form_of_only_entries += 1
             targets = extract_form_of_targets(entry)
+            if targets:
+                deferred_form_of.append((word_lower, targets))
+            continue
+
+        if skip_compound_only and is_compound_of_only_entry(entry):
+            collector.form_of_only_entries += 1
+            targets = extract_compound_of_targets(entry)
+            if targets:
+                deferred_form_of.append((word_lower, targets))
+            continue
+
+        if exclude_non_mandarin and is_non_mandarin_only_entry(entry):
+            collector.skipped_no_sense += 1
+            continue
+
+        # Resolve entries that carry redirects without any glosses (e.g. zh simplified character stubs)
+        raw_senses = entry.get("senses") or []
+        if entry.get("redirects") and not any(s.get("glosses") for s in raw_senses):
+            collector.form_of_only_entries += 1
+            targets = extract_redirect_targets(entry)
             if targets:
                 deferred_form_of.append((word_lower, targets))
             continue
@@ -1038,17 +1437,32 @@ def build_language_pack(
             used_tatoeba_ex=diag["used_tatoeba_ex"],
         )
 
-        # Register reverse surface-form lookup entries from this lemma's own inflections
+        # Register reverse surface-form lookup entries from this lemma's own inflections & variants
         for f_obj in clean_forms:
             surf = f_obj["form"].strip().lower()
             if surf and surf != word_lower:
                 form_lookup_pairs.add((surf, lemma_id))
-        for hk in ("plural", "feminine", "masculine", "comparative", "superlative"):
+        for hk in (
+            "simplified",
+            "traditional",
+            "plural",
+            "feminine",
+            "masculine",
+            "comparative",
+            "superlative",
+        ):
             val = struct.get(hk)
             if isinstance(val, str):
                 surf = val.strip().lower()
                 if surf and surf != word_lower:
                     form_lookup_pairs.add((surf, lemma_id))
+        if lang_code == "ja":
+            for rk in ("reading", "romanization"):
+                val = struct.get(rk)
+                if isinstance(val, str):
+                    surf = val.strip().lower()
+                    if surf and surf != word_lower and (rk == "reading" or len(surf) >= 2):
+                        form_lookup_pairs.add((surf, lemma_id))
 
         # Track referenced self-describing label keys
         if struct.get("pos"):
