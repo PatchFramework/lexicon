@@ -8,8 +8,8 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 SCHEMA_VERSION = 1
 
 # Supported languages and their upstream Kaikki.org + Tatoeba download URLs.
-# Adding a new language only requires appending an entry here and adding its
-# source-language labels to LABEL_CATALOG below.
+# Optional per-language processing flags tailor tokenization, orthographic
+# normalization, reading extraction, and non-lemma filtering to each language.
 LANGUAGES: Dict[str, Dict[str, Any]] = {
     "de": {
         "name": "German",
@@ -35,6 +35,45 @@ LANGUAGES: Dict[str, Dict[str, Any]] = {
         "tatoeba_url": "https://downloads.tatoeba.org/exports/per_language/spa/spa_sentences_detailed.tsv.bz2",
         "tatoeba_filename": "spa_sentences_detailed.tsv.bz2",
     },
+    "fr": {
+        "name": "French",
+        "native_name": "Français",
+        "kaikki_url": "https://kaikki.org/dictionary/French/kaikki.org-dictionary-French.jsonl.gz",
+        "kaikki_filename": "kaikki.org-dictionary-French.jsonl.gz",
+        "tatoeba_url": "https://downloads.tatoeba.org/exports/per_language/fra/fra_sentences_detailed.tsv.bz2",
+        "tatoeba_filename": "fra_sentences_detailed.tsv.bz2",
+    },
+    "it": {
+        "name": "Italian",
+        "native_name": "Italiano",
+        "kaikki_url": "https://kaikki.org/dictionary/Italian/kaikki.org-dictionary-Italian.jsonl.gz",
+        "kaikki_filename": "kaikki.org-dictionary-Italian.jsonl.gz",
+        "tatoeba_url": "https://downloads.tatoeba.org/exports/per_language/ita/ita_sentences_detailed.tsv.bz2",
+        "tatoeba_filename": "ita_sentences_detailed.tsv.bz2",
+        # Strip Wiktionary pronunciation-guide stress accents from inflected forms
+        # (e.g. parlàre -> parlare, pàrlo -> parlo) while preserving final accents.
+        "strip_editorial_accents": True,
+        # Exclude clitic-attached verb compound stubs (e.g. parlarmi, dallo) from lemmas.
+        "skip_compound_of_only": True,
+        # Skip malformed poetic/apocopic truncation sub-tables in conjugation blocks.
+        "skip_inflection_templates": ("m",),
+    },
+    "ja": {
+        "name": "Japanese",
+        "native_name": "日本語",
+        "kaikki_url": "https://kaikki.org/dictionary/Japanese/kaikki.org-dictionary-Japanese.jsonl.gz",
+        "kaikki_filename": "kaikki.org-dictionary-Japanese.jsonl.gz",
+        "tatoeba_url": "https://downloads.tatoeba.org/exports/per_language/jpn/jpn_sentences_detailed.tsv.bz2",
+        "tatoeba_filename": "jpn_sentences_detailed.tsv.bz2",
+        # Non-whitespace-delimited script: tokenize Tatoeba sentences via wordfreq (MeCab).
+        "use_wordfreq_tokenize": True,
+        # Skip pure soft-redirects and standalone rōmaji transcription stub entries.
+        "skip_pos": ("soft-redirect", "romanization"),
+        # Skip classical Japanese (bungo) and extended/malformed conjugation sub-tables.
+        "skip_inflection_templates": ("ja-conj-bungo", "ja-conj-ex"),
+        # Extract kana reading (from canonical ruby or sounds) and primary romanization.
+        "extract_reading": "ja_kana",
+    },
     "pt": {
         "name": "Portuguese",
         "native_name": "Português",
@@ -42,6 +81,25 @@ LANGUAGES: Dict[str, Dict[str, Any]] = {
         "kaikki_filename": "kaikki.org-dictionary-Portuguese.jsonl.gz",
         "tatoeba_url": "https://downloads.tatoeba.org/exports/per_language/por/por_sentences_detailed.tsv.bz2",
         "tatoeba_filename": "por_sentences_detailed.tsv.bz2",
+    },
+    "zh": {
+        "name": "Chinese",
+        "native_name": "中文",
+        "kaikki_url": "https://kaikki.org/dictionary/Chinese/kaikki.org-dictionary-Chinese.jsonl.gz",
+        "kaikki_filename": "kaikki.org-dictionary-Chinese.jsonl.gz",
+        "tatoeba_url": "https://downloads.tatoeba.org/exports/per_language/cmn/cmn_sentences_detailed.tsv.bz2",
+        "tatoeba_filename": "cmn_sentences_detailed.tsv.bz2",
+        # Non-whitespace-delimited script: tokenize Tatoeba sentences via wordfreq (jieba).
+        "use_wordfreq_tokenize": True,
+        # Exclude simplified->traditional soft-redirect stubs from lemmas (resolved into form_lookup).
+        "skip_pos": ("soft-redirect",),
+        # Extract Standard Mandarin Pinyin reading from sounds[].
+        "extract_reading": "zh_pinyin",
+        # Exclude entries whose glossed senses belong exclusively to non-Mandarin varieties.
+        "exclude_non_mandarin_only": True,
+        # wordfreq internally maps Traditional/Simplified to the same frequency bucket;
+        # summing across script variants would double-count probabilities.
+        "sum_form_zipf": False,
     },
 }
 
@@ -65,30 +123,123 @@ EXCLUDED_FORM_TAGS: Set[str] = {
     "multiword-construction",
     "includes-article",
     "combined-form",
-    # Archaic, dialectal, humorous, diminutive, or non-canonical variants
+    # Archaic, dialectal, literary, humorous, affective, or non-canonical variants
     "archaic",
     "obsolete",
     "dated",
     "rare",
+    "uncommon",
     "historical",
     "dialectal",
     "regional",
     "nonstandard",
+    "proscribed",
+    "misspelling",
+    "misconstruction",
     "humorous",
     "colloquial",
+    "literary",
+    "poetic",
     "pronunciation-spelling",
     "alternative",
     "Internet",
     "slang",
     "vulgar",
     "diminutive",
+    "augmentative",
+    "pejorative",
+    "endearing",
+    "derogatory",
     "predicative",
     "apocopic",
-    # Duplicate Spanish -se subjunctive variant (keeps standard -ra imperfect subjunctive)
-    "imperfect-se",
+    "contraction",
+    "short-form",
+    # Language-specific non-standard or historical orthography variants
+    "imperfect-se",                     # Duplicate Spanish -se subjunctive variant
+    "Traditional",                      # Italian traditional accent/spelling variants
+    "Second-Round-Simplified-Chinese",  # Obsolete 1977 PRC draft characters
+    "kyūjitai",                         # Pre-1946 Japanese kanji forms
+    "ateji",                            # Phonetic kanji spellings
 }
 
 EXCLUDED_FORM_PREFIXES: Tuple[str, ...] = ("dummy-", "error-")
+
+# Bare articles guarded against malformed Wiktionary article-split noun rows
+BARE_ARTICLES: frozenset[str] = frozenset(
+    {
+        # German
+        "der", "die", "das", "den", "dem", "des",
+        "ein", "eine", "einen", "einem", "einer", "eines",
+        # English
+        "the",
+        # Spanish
+        "el", "la", "los", "las", "un", "una", "unos", "unas",
+        # Portuguese
+        "o", "a", "os", "as", "um", "uma", "uns", "umas",
+        # French
+        "le", "les", "une", "des", "du", "au", "aux", "l'",
+        # Italian
+        "il", "lo", "i", "gli", "uno", "un'",
+    }
+)
+
+# Italian monosyllables that Wiktionary marks with an editorial stress accent
+# even though standard Italian orthography writes them unaccented.
+ITALIAN_UNACCENTED_MONOSYLLABLES: Dict[str, str] = {
+    "dò": "do",
+    "fà": "fa",
+    "fù": "fu",
+    "hà": "ha",
+    "hò": "ho",
+    "sà": "sa",
+    "sò": "so",
+    "stà": "sta",
+    "stò": "sto",
+    "và": "va",
+}
+
+# Japanese classical bound-stem / bungo tags pruned from verb and adjective forms
+JA_EXCLUDED_STEM_TAGS: Set[str] = {
+    "imperfective",
+    "terminative",
+    "attributive",
+    "irrealis",
+    "realis",
+    "contrastive",
+    "perfect",
+}
+
+# Non-Mandarin Sinitic variety tags used to filter Chinese dialect-only entries
+# and penalize non-Mandarin senses when selecting the primary gloss.
+ZH_NON_MANDARIN_TAGS: Set[str] = {
+    "Cantonese",
+    "Hokkien",
+    "Hakka",
+    "Min-Nan",
+    "Min",
+    "Wu",
+    "Teochew",
+    "Min-Dong",
+    "Min-Bei",
+    "Xiang",
+    "Gan",
+    "Jin",
+    "Puxian-Min",
+    "Taishanese",
+    "Shanghainese",
+    "Taiwanese-Hokkien",
+    "Zhangzhou-Hokkien",
+    "Quanzhou",
+    "Xiamen",
+    "Hong-Kong",
+    "Macau",
+    "Leizhou",
+    "Hainanese",
+    "Sichuanese",
+    "Dungan",
+    "Literary-Chinese",
+    "Classical-Chinese",
+}
 
 # Adjective declension-grid tags pruned to prevent 170+ form explosions in inflected languages
 ADJ_EXCLUDED_GRID_TAGS: Set[str] = {
@@ -121,6 +272,7 @@ REGISTER_TAGS: Set[str] = {
     "derogatory",
     "polite",
     "honorific",
+    "humble",
     "literary",
     "poetic",
     "humorous",
@@ -171,6 +323,7 @@ MODERATE_PENALTY_SENSE_TAGS: Set[str] = {
     "offensive",
     "colloquial",
     "figurative",
+    "figuratively",
     "humorous",
     "jocular",
     "nonstandard",
@@ -251,6 +404,7 @@ def zipf_to_cefr(zipf: float) -> str:
         if zipf >= min_zipf:
             return level
     return "C2"
+
 
 # Source-language self-describing display labels per language pack:
 # (scope, key) -> (sort_order, label, native_cue)
@@ -369,6 +523,172 @@ LABEL_CATALOG: Dict[str, Dict[Tuple[str, str], Tuple[int, str, Optional[str]]]] 
         ("slot", "pl"): (4, "Plural", None),
         ("slot", "base"): (1, "Base", None),
     },
+    "fr": {
+        ("gender", "m"): (1, "Masculin", "le"),
+        ("gender", "f"): (2, "Féminin", "la"),
+        ("pos", "noun"): (1, "Nom", None),
+        ("pos", "verb"): (2, "Verbe", None),
+        ("pos", "adj"): (3, "Adjectif", None),
+        ("pos", "adv"): (4, "Adverbe", None),
+        ("pos", "prep"): (5, "Préposition", None),
+        ("pos", "pron"): (6, "Pronom", None),
+        ("pos", "conj"): (7, "Conjonction", None),
+        ("pos", "intj"): (8, "Interjection", None),
+        ("pos", "name"): (9, "Nom propre", None),
+        ("pos", "num"): (10, "Numéral", None),
+        ("pos", "det"): (11, "Déterminant", None),
+        ("pos", "article"): (12, "Article", None),
+        ("pos", "phrase"): (13, "Locution", None),
+        ("pos", "proverb"): (14, "Proverbe", None),
+        ("pos", "prep_phrase"): (15, "Locution prépositive", None),
+        ("pos", "prefix"): (16, "Préfixe", None),
+        ("pos", "suffix"): (17, "Suffixe", None),
+        ("pos", "character"): (18, "Caractère", None),
+        ("pos", "contraction"): (19, "Contraction", None),
+        ("pos", "interfix"): (20, "Interfixe", None),
+        ("pos", "particle"): (21, "Particule", None),
+        ("pos", "postp"): (22, "Postposition", None),
+        ("pos", "punct"): (23, "Ponctuation", None),
+        ("pos", "symbol"): (24, "Symbole", None),
+        ("group", "non_finite"): (10, "Modes impersonnels", None),
+        ("group", "pres_ind"): (20, "Présent", None),
+        ("group", "impf_ind"): (30, "Imparfait", None),
+        ("group", "past_ind"): (40, "Passé simple", None),
+        ("group", "fut_ind"): (50, "Futur simple", None),
+        ("group", "cond"): (60, "Conditionnel présent", None),
+        ("group", "subj_pres"): (70, "Subjonctif présent", None),
+        ("group", "subj_impf"): (80, "Subjonctif imparfait", None),
+        ("group", "imp"): (90, "Impératif", None),
+        ("group", "adj_forms"): (10, "Accord", None),
+        ("group", "sg"): (10, "Singulier", None),
+        ("group", "pl"): (20, "Pluriel", None),
+        ("slot", "inf"): (1, "Infinitif", None),
+        ("slot", "part_pres"): (2, "Participe présent", None),
+        ("slot", "part_past"): (3, "Participe passé", None),
+        ("slot", "ger"): (4, "Gérondif", None),
+        ("slot", "1s"): (1, "1re pers. sg.", "je"),
+        ("slot", "2s"): (2, "2e pers. sg.", "tu"),
+        ("slot", "3s"): (3, "3e pers. sg.", "il/elle/on"),
+        ("slot", "1p"): (4, "1re pers. pl.", "nous"),
+        ("slot", "2p"): (5, "2e pers. pl.", "vous"),
+        ("slot", "3p"): (6, "3e pers. pl.", "ils/elles"),
+        ("slot", "nom"): (1, "Nominatif", None),
+        ("slot", "gen"): (2, "Génitif", None),
+        ("slot", "dat"): (3, "Datif", None),
+        ("slot", "acc"): (4, "Accusatif", None),
+        ("slot", "f"): (1, "Féminin", None),
+        ("slot", "mp"): (2, "Masc. pl.", None),
+        ("slot", "fp"): (3, "Fém. pl.", None),
+        ("slot", "pl"): (4, "Pluriel", None),
+        ("slot", "m_prevocalic"): (5, "Masc. devant voyelle", None),
+        ("slot", "base"): (1, "Base", None),
+    },
+    "it": {
+        ("gender", "m"): (1, "Maschile", "il"),
+        ("gender", "f"): (2, "Femminile", "la"),
+        ("pos", "noun"): (1, "Sostantivo", None),
+        ("pos", "verb"): (2, "Verbo", None),
+        ("pos", "adj"): (3, "Aggettivo", None),
+        ("pos", "adv"): (4, "Avverbio", None),
+        ("pos", "prep"): (5, "Preposizione", None),
+        ("pos", "pron"): (6, "Pronome", None),
+        ("pos", "conj"): (7, "Congiunzione", None),
+        ("pos", "intj"): (8, "Interiezione", None),
+        ("pos", "name"): (9, "Nome proprio", None),
+        ("pos", "num"): (10, "Numerale", None),
+        ("pos", "det"): (11, "Determinante", None),
+        ("pos", "article"): (12, "Articolo", None),
+        ("pos", "phrase"): (13, "Locuzione", None),
+        ("pos", "proverb"): (14, "Proverbio", None),
+        ("pos", "prep_phrase"): (15, "Locuzione preposizionale", None),
+        ("pos", "prefix"): (16, "Prefisso", None),
+        ("pos", "suffix"): (17, "Suffisso", None),
+        ("pos", "character"): (18, "Carattere", None),
+        ("pos", "contraction"): (19, "Contrazione", None),
+        ("pos", "particle"): (20, "Particella", None),
+        ("pos", "punct"): (21, "Punteggiatura", None),
+        ("pos", "symbol"): (22, "Simbolo", None),
+        ("group", "non_finite"): (10, "Modi indefiniti", None),
+        ("group", "pres_ind"): (20, "Presente", None),
+        ("group", "impf_ind"): (30, "Imperfetto", None),
+        ("group", "past_ind"): (40, "Passato remoto", None),
+        ("group", "fut_ind"): (50, "Futuro semplice", None),
+        ("group", "cond"): (60, "Condizionale presente", None),
+        ("group", "subj_pres"): (70, "Congiuntivo presente", None),
+        ("group", "subj_impf"): (80, "Congiuntivo imperfetto", None),
+        ("group", "imp"): (90, "Imperativo", None),
+        ("group", "imp_neg"): (100, "Imperativo negativo", None),
+        ("group", "adj_forms"): (10, "Accordo", None),
+        ("slot", "inf"): (1, "Infinito", None),
+        ("slot", "ger"): (2, "Gerundio", None),
+        ("slot", "part_pres"): (3, "Participio presente", None),
+        ("slot", "part_past"): (4, "Participio passato", None),
+        ("slot", "1s"): (1, "1ª pers. sg.", "io"),
+        ("slot", "2s"): (2, "2ª pers. sg.", "tu"),
+        ("slot", "3s"): (3, "3ª pers. sg.", "lui/lei"),
+        ("slot", "1p"): (4, "1ª pers. pl.", "noi"),
+        ("slot", "2p"): (5, "2ª pers. pl.", "voi"),
+        ("slot", "3p"): (6, "3ª pers. pl.", "loro"),
+        ("slot", "f"): (1, "Femminile", None),
+        ("slot", "mp"): (2, "Masc. pl.", None),
+        ("slot", "fp"): (3, "Fem. pl.", None),
+        ("slot", "pl"): (4, "Plurale", None),
+        ("slot", "base"): (1, "Base", None),
+    },
+    "ja": {
+        ("pos", "noun"): (1, "名詞", None),
+        ("pos", "verb"): (2, "動詞", None),
+        ("pos", "adj"): (3, "形容詞", None),
+        ("pos", "adv"): (4, "副詞", None),
+        ("pos", "pron"): (5, "代名詞", None),
+        ("pos", "conj"): (6, "接続詞", None),
+        ("pos", "intj"): (7, "感動詞", None),
+        ("pos", "name"): (8, "固有名詞", None),
+        ("pos", "num"): (9, "数詞", None),
+        ("pos", "particle"): (10, "助詞", None),
+        ("pos", "postp"): (11, "助詞", None),
+        ("pos", "counter"): (12, "助数詞", None),
+        ("pos", "det"): (13, "連体詞", None),
+        ("pos", "phrase"): (14, "成句", None),
+        ("pos", "proverb"): (15, "ことわざ", None),
+        ("pos", "character"): (16, "漢字", None),
+        ("pos", "prefix"): (17, "接頭辞", None),
+        ("pos", "suffix"): (18, "接尾辞", None),
+        ("pos", "affix"): (19, "接辞", None),
+        ("pos", "syllable"): (20, "音節", None),
+        ("pos", "adnominal"): (21, "連体詞", None),
+        ("pos", "combining_form"): (22, "結合形", None),
+        ("pos", "infix"): (23, "接中辞", None),
+        ("pos", "punct"): (24, "約物", None),
+        ("pos", "symbol"): (25, "記号", None),
+        ("group", "ja_basic"): (10, "基本活用", None),
+        ("group", "ja_voice"): (20, "態・法", None),
+        ("group", "ja_plain"): (10, "普通形", None),
+        ("group", "ja_polite"): (20, "丁寧形", None),
+        ("group", "ja_adj_other"): (30, "その他活用", None),
+        ("slot", "polite"): (1, "丁寧形", "〜ます"),
+        ("slot", "past"): (2, "過去形", "〜た"),
+        ("slot", "negative"): (3, "否定形", "〜ない"),
+        ("slot", "te"): (4, "て形", "〜て"),
+        ("slot", "stem"): (5, "連用形", None),
+        ("slot", "neg_cont"): (6, "否定連用", "〜ず"),
+        ("slot", "potential"): (1, "可能形", None),
+        ("slot", "passive"): (2, "受身形", None),
+        ("slot", "causative"): (3, "使役形", None),
+        ("slot", "volitional"): (4, "意向形", None),
+        ("slot", "conditional"): (5, "仮定形", "〜ば"),
+        ("slot", "imperative"): (6, "命令形", None),
+        ("slot", "pres"): (1, "現在", None),
+        ("slot", "neg"): (2, "否定", None),
+        ("slot", "neg_past"): (3, "過去否定", None),
+        ("slot", "cond"): (1, "条件（ば）", None),
+        ("slot", "cond_past"): (2, "条件（たら）", None),
+        ("slot", "adv"): (3, "副詞形", None),
+        ("slot", "adnom"): (4, "連体形", None),
+        ("slot", "vol"): (5, "推量", None),
+        ("slot", "noun"): (6, "名詞化", "〜さ"),
+        ("slot", "base"): (1, "基本形", None),
+    },
     "pt": {
         ("gender", "m"): (1, "Masculino", "o"),
         ("gender", "f"): (2, "Feminino", "a"),
@@ -412,5 +732,31 @@ LABEL_CATALOG: Dict[str, Dict[Tuple[str, str], Tuple[int, str, Optional[str]]]] 
         ("slot", "fp"): (3, "Fem. pl.", None),
         ("slot", "pl"): (4, "Plural", None),
         ("slot", "base"): (1, "Base", None),
+    },
+    "zh": {
+        ("pos", "noun"): (1, "名词", None),
+        ("pos", "verb"): (2, "动词", None),
+        ("pos", "adj"): (3, "形容词", None),
+        ("pos", "adv"): (4, "副词", None),
+        ("pos", "prep"): (5, "介词", None),
+        ("pos", "pron"): (6, "代词", None),
+        ("pos", "conj"): (7, "连词", None),
+        ("pos", "intj"): (8, "感叹词", None),
+        ("pos", "name"): (9, "专有名词", None),
+        ("pos", "num"): (10, "数词", None),
+        ("pos", "classifier"): (11, "量词", None),
+        ("pos", "particle"): (12, "助词", None),
+        ("pos", "det"): (13, "限定词", None),
+        ("pos", "postp"): (14, "后置词", None),
+        ("pos", "circumpos"): (15, "框式介词", None),
+        ("pos", "phrase"): (16, "短语", None),
+        ("pos", "idiom"): (17, "成语", None),
+        ("pos", "proverb"): (18, "谚语", None),
+        ("pos", "character"): (19, "汉字", None),
+        ("pos", "prefix"): (20, "前缀", None),
+        ("pos", "suffix"): (21, "后缀", None),
+        ("pos", "affix"): (22, "词缀", None),
+        ("pos", "punct"): (23, "标点", None),
+        ("pos", "symbol"): (24, "符号", None),
     },
 }
