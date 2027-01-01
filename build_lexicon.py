@@ -77,6 +77,13 @@ JA_PURE_KANA_RE = re.compile(r"^[ぁ-ゖァ-ヺー・]+$")
 ZH_PINYIN_NUM_PAREN_RE = re.compile(r"\s*\([^)]*[¹²³⁴⁵0-9][^)]*\)")
 DA_PAREN_AUX_RE = re.compile(r"^\([^)]+\)\s+")
 CYRILLIC_RE = re.compile(r"[\u0400-\u04FF]")
+CJK_IDEOGRAPH_RE = re.compile(r"[\u2E80-\u9FFF\uF900-\uFAFF\U00020000-\U0003FFFF]")
+AR_DIACRITICS_RE = re.compile(r"[\u064B-\u065F\u0670\u0640]")
+DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
+ASCII_LETTER_RE = re.compile(r"[A-Za-z]")
+NON_INFLECTION_TAGS: frozenset[str] = frozenset(
+    {"aspect-pf", "aspect-impf", "counter", "classifier"}
+)
 BG_CANON_SUFFIX_RE = re.compile(r"\s+first-singular\b.*$", re.IGNORECASE)
 LT_CANON_GENDER_RE = re.compile(r"\s([mf])\s+stress pattern\b")
 FOOTNOTE_SUFFIX_RE = re.compile(r"(?:\^\*|\^†|\^△|\*)+$")
@@ -314,9 +321,22 @@ def build_tatoeba_index(
 
     clean_sents.sort(key=lambda x: x[3], reverse=True)
 
+    cfg = LANGUAGES.get(lang_code, {})
+    match_multiword = bool(cfg.get("match_multiword_tatoeba"))
+    strip_ar = bool(cfg.get("strip_arabic_diacritics_for_lookup"))
+
     token_to_sents: Dict[str, List[int]] = defaultdict(list)
     for idx, (_, text, _, _) in enumerate(clean_sents):
-        for tok in set(t.lower() for t in tokenize_sentence(text, lang_code)):
+        toks = [
+            strip_arabic_diacritics(t.lower()) if strip_ar else t.lower()
+            for t in tokenize_sentence(text, lang_code)
+        ]
+        keys: Set[str] = set(toks)
+        if match_multiword:
+            for n in (2, 3):
+                for i in range(len(toks) - n + 1):
+                    keys.add(" ".join(toks[i : i + n]))
+        for tok in keys:
             if len(token_to_sents[tok]) < max_per_token:
                 token_to_sents[tok].append(idx)
 
@@ -347,8 +367,14 @@ def select_tatoeba_examples(
       - Remaining slots filled with additional base-form sentences
     Returns (sentences, [(sentence_id, username), ...]).
     """
+    cfg = LANGUAGES.get(lang_code, {})
+    match_multiword = bool(cfg.get("match_multiword_tatoeba"))
+    strip_ar = bool(cfg.get("strip_arabic_diacritics_for_lookup"))
+
     base = word.strip().lower()
-    if not base or " " in base or not token_to_sents:
+    if strip_ar:
+        base = strip_arabic_diacritics(base)
+    if not base or (not match_multiword and " " in base) or not token_to_sents:
         return [], []
 
     wf_lc = _wf_lang(lang_code)
@@ -356,10 +382,12 @@ def select_tatoeba_examples(
     inflected_forms: List[str] = []
     seen_forms = {base}
     for f_obj in clean_forms:
-        if any(t in ("aspect-pf", "aspect-impf") for t in (f_obj.get("tags") or ())):
+        if any(t in NON_INFLECTION_TAGS for t in (f_obj.get("tags") or ())):
             continue
         f_str = f_obj["form"].strip().lower()
-        if f_str and f_str not in seen_forms and " " not in f_str:
+        if strip_ar:
+            f_str = strip_arabic_diacritics(f_str)
+        if f_str and f_str not in seen_forms and (match_multiword or " " not in f_str):
             seen_forms.add(f_str)
             inflected_forms.append(f_str)
 
@@ -451,6 +479,15 @@ def is_non_croatian_only_entry(entry: Dict[str, Any]) -> bool:
 
 def has_cyrillic(text: str) -> bool:
     return bool(CYRILLIC_RE.search(text))
+
+
+def has_cjk(text: str) -> bool:
+    return bool(CJK_IDEOGRAPH_RE.search(text))
+
+
+def strip_arabic_diacritics(text: str) -> str:
+    """Strips Arabic vowel marks (harakāt), superscript alif, and tatweel, normalizing alif wasla."""
+    return AR_DIACRITICS_RE.sub("", text).replace("\u0671", "\u0627")
 
 
 def extract_form_of_targets(entry: Dict[str, Any]) -> Set[str]:
@@ -728,6 +765,66 @@ def extract_ko_romanization(entry: Dict[str, Any]) -> Optional[str]:
             r_str = (fo.get("form") or "").strip()
             if r_str and r_str.lower() != word.lower():
                 return r_str
+    return None
+
+
+def extract_romanization_script(entry: Dict[str, Any]) -> Optional[str]:
+    """Extracts primary Latin romanization from forms[] (used by Greek, Hindi, etc.)."""
+    return extract_ko_romanization(entry)
+
+
+def extract_arabic_scripts(
+    entry: Dict[str, Any],
+) -> Tuple[Optional[str], Optional[str]]:
+    """
+    Extracts vocalized Arabic (with harakāt/tashkīl from `canonical`) and
+    primary Latin romanization for Arabic (`ar`) entries.
+    """
+    word = (entry.get("word") or "").strip()
+    pos = (entry.get("pos") or "").strip()
+    word_plain = strip_arabic_diacritics(word)
+    vocalized: Optional[str] = None
+    romanization: Optional[str] = None
+
+    for fo in entry.get("forms") or []:
+        tags = fo.get("tags") or []
+        fstr = (fo.get("form") or "").strip()
+        if not fstr:
+            continue
+        if vocalized is None and "canonical" in tags:
+            if fstr != word and strip_arabic_diacritics(fstr) == word_plain:
+                vocalized = fstr
+        if (
+            romanization is None
+            and pos != "character"
+            and "romanization" in tags
+            and not (set(tags) & EXCLUDED_FORM_TAGS)
+        ):
+            if fstr.lower() != word.lower():
+                romanization = fstr
+
+    return vocalized, romanization
+
+
+def extract_id_diacritic_script(entry: Dict[str, Any]) -> Optional[str]:
+    """
+    Extracts KBBI schwa/e pronunciation diacritics (e.g. `besar` -> `bêsar`,
+    `pergi` -> `pêrgi`) from Indonesian `canonical` forms when they differ from
+    `word` solely by combining diacritics.
+    """
+    word = (entry.get("word") or "").strip()
+    for fo in entry.get("forms") or []:
+        tags = fo.get("tags") or []
+        if "canonical" not in tags:
+            continue
+        fstr = (fo.get("form") or "").strip()
+        if not fstr or fstr == word:
+            continue
+        folded = "".join(
+            ch for ch in unicodedata.normalize("NFD", fstr) if not unicodedata.combining(ch)
+        )
+        if folded == word:
+            return fstr
     return None
 
 
@@ -1797,6 +1894,241 @@ def extract_lt_verb_forms(
     return clean
 
 
+def extract_hi_verb_forms(
+    raw_forms: Iterable[Dict[str, Any]], word: str = ""
+) -> List[Dict[str, Any]]:
+    """
+    Normalizes Hindi `hi-conj` verb tables:
+      1. Drops ~200+ multi-word periphrastic auxiliary rows (habitual/progressive/
+         perfective compound tenses) by keeping only synthetic forms with at most
+         as many spaces as the lemma (preserving conjunct verbs like `घृणा करना`).
+      2. Drops untagged Latin romanization duplicates leaked inside `hi-conj`
+         imperatives, Urdu script forms, counterfactual/presumptive/prospective
+         bloat, and redundant formal 2p duplicates.
+      3. Retains core learner forms: stem, oblique infinitive, conjunctive (`-के`),
+         habitual & perfective participles (m/f), synthetic present (`होना`),
+         simple past (`m_s`/`m_p`/`f_s`/`f_p`), synthetic future (m & f),
+         subjunctive, and 3-level imperative (`तू`/`तुम`/`आप`).
+    """
+    max_spaces = word.strip().count(" ")
+    clean: List[Dict[str, Any]] = []
+    seen: Set[Tuple[str, frozenset]] = set()
+    conj_cands: List[str] = []
+    imperf_rows: List[Tuple[str, str]] = []
+    perf_rows: List[Tuple[str, str]] = []
+    subj_pres_rows: List[Tuple[str, str]] = []
+    subj_fut_rows: List[Tuple[str, str]] = []
+
+    def _add(form_str: str, tags: List[str]) -> None:
+        s = form_str.strip()
+        if not s or s.lower() in PLACEHOLDER_FORMS:
+            return
+        key = (s, frozenset(tags))
+        if key not in seen:
+            seen.add(key)
+            clean.append({"form": s, "tags": tags})
+
+    def _hi_person_slot(tset: frozenset[str]) -> Optional[str]:
+        if "formal" in tset:
+            return None
+        if "first-person" in tset and "singular" in tset:
+            return "1s"
+        if "second-person" in tset and "singular" in tset and "third-person" in tset:
+            return "2s_3s"
+        if "second-person" in tset and "plural" in tset and "first-person" not in tset and "third-person" not in tset:
+            return "2p"
+        if "first-person" in tset and "plural" in tset and "third-person" in tset:
+            return "1p_3p"
+        return None
+
+    def _hi_gender_num_slot(tset: frozenset[str]) -> Optional[str]:
+        if "formal" in tset:
+            return None
+        if "masculine" in tset:
+            if "singular" in tset:
+                return "m_s"
+            if "plural" in tset:
+                return "m_p"
+        elif "feminine" in tset:
+            if "singular" in tset and "first-person" in tset and "third-person" in tset:
+                return "f_s"
+            if "plural" in tset and "first-person" in tset and "third-person" in tset:
+                return "f_p"
+        return None
+
+    for fo in raw_forms or []:
+        tags = [t for t in (fo.get("tags") or []) if t]
+        tset = frozenset(tags)
+        fstr = (fo.get("form") or "").strip()
+        if not tags or "canonical" in tset or "romanization" in tset:
+            continue
+        if _is_excluded_form_tags(tset, lang_code="hi", pos="verb"):
+            continue
+        if not fstr or fstr.lower() in PLACEHOLDER_FORMS or _is_ipa_string(fstr):
+            continue
+        if ASCII_LETTER_RE.search(fstr):
+            continue
+        if fstr.count(" ") > max_spaces:
+            continue
+        if tset & {"counterfactual", "presumptive", "agentive", "prospective", "progressive"}:
+            continue
+
+        if tset == frozenset({"stem"}):
+            _add(fstr, ["hi-nf-stem"])
+        elif tset == frozenset({"infinitive", "oblique"}):
+            _add(fstr, ["hi-nf-inf_obl"])
+        elif tset == frozenset({"conjunctive"}):
+            conj_cands.append(fstr)
+        elif tset == frozenset({"direct", "habitual", "masculine", "singular"}):
+            _add(fstr, ["hi-nf-part_hab"])
+        elif tset == frozenset({"feminine", "habitual", "singular"}):
+            _add(fstr, ["hi-nf-part_hab_f"])
+        elif tset == frozenset({"direct", "masculine", "perfective", "singular"}):
+            _add(fstr, ["hi-nf-part_perf"])
+        elif tset == frozenset({"feminine", "perfective", "singular"}):
+            _add(fstr, ["hi-nf-part_perf_f"])
+        elif "indicative" in tset and "present" in tset:
+            ps = _hi_person_slot(tset)
+            if ps:
+                _add(fstr, [f"hi-pres-{ps}"])
+        elif "indicative" in tset and "imperfect" in tset:
+            gs = _hi_gender_num_slot(tset)
+            if gs:
+                imperf_rows.append((gs, fstr))
+        elif "indicative" in tset and "perfect" in tset:
+            gs = _hi_gender_num_slot(tset)
+            if gs:
+                perf_rows.append((gs, fstr))
+        elif "indicative" in tset and "future" in tset:
+            ps = _hi_person_slot(tset)
+            if ps:
+                if "masculine" in tset:
+                    _add(fstr, [f"hi-fut-m-{ps}"])
+                elif "feminine" in tset:
+                    _add(fstr, [f"hi-fut-f-{ps}"])
+        elif "subjunctive" in tset:
+            ps = _hi_person_slot(tset)
+            if ps:
+                if "present" in tset:
+                    subj_pres_rows.append((ps, fstr))
+                elif "future" in tset:
+                    subj_fut_rows.append((ps, fstr))
+        elif "imperative" in tset and "present" in tset and "future" not in tset:
+            if "second-person" in tset and "singular" in tset:
+                _add(fstr, ["hi-imp-2s_int"])
+            elif "formal" in tset and "second-person" in tset and "plural" in tset:
+                _add(fstr, ["hi-imp-2p_pol"])
+            elif (
+                "second-person" in tset
+                and "plural" in tset
+                and "formal" not in tset
+                and "third-person" not in tset
+            ):
+                _add(fstr, ["hi-imp-2p_fam"])
+
+    if conj_cands:
+        best_conj = next((c for c in conj_cands if c.endswith("के")), conj_cands[0])
+        _add(best_conj, ["hi-nf-conj"])
+
+    for gs, fstr in (imperf_rows if imperf_rows else perf_rows):
+        _add(fstr, [f"hi-past-{gs}"])
+
+    for ps, fstr in (subj_pres_rows if subj_pres_rows else subj_fut_rows):
+        _add(fstr, [f"hi-subj-{ps}"])
+
+    return clean
+
+
+def extract_ar_verb_forms(raw_forms: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    Normalizes Arabic `ar-conj` verb tables:
+      1. Retains active past (perfective), active present/non-past (indicative),
+         active imperative, verbal noun (maṣdar), and active/passive participles.
+      2. Drops passive finite grids, dual conjugations, classical jussive &
+         subjunctive mood grids, and duplicate feminine 1st-person rows
+         (reducing ~135-496 raw forms down to ~27 clean learner forms).
+    """
+    clean: List[Dict[str, Any]] = []
+    seen: Set[Tuple[str, frozenset]] = set()
+    raw_list = list(raw_forms or [])
+    has_conj = any(fo.get("source") == "conjugation" for fo in raw_list)
+
+    def _add(form_str: str, tags: List[str]) -> None:
+        s = form_str.strip()
+        if not s or s.lower() in PLACEHOLDER_FORMS or _is_ipa_string(s):
+            return
+        key = (s, frozenset(tags))
+        if key not in seen:
+            seen.add(key)
+            clean.append({"form": s, "tags": tags})
+
+    def _ar_slot(tset: frozenset[str]) -> Optional[str]:
+        if "dual" in tset:
+            return None
+        num = "s" if "singular" in tset else ("p" if "plural" in tset else None)
+        if not num:
+            return None
+        if "first-person" in tset:
+            if "feminine" in tset and "masculine" not in tset:
+                return None
+            return f"1{num}"
+        g = "m" if "masculine" in tset else ("f" if "feminine" in tset else None)
+        if not g:
+            return None
+        if "second-person" in tset:
+            return f"2{num}_{g}"
+        if "third-person" in tset:
+            return f"3{num}_{g}"
+        return None
+
+    for fo in raw_list:
+        tags = [t for t in (fo.get("tags") or []) if t]
+        tset = frozenset(tags)
+        fstr = (fo.get("form") or "").strip()
+        src = fo.get("source")
+
+        if not tags or "canonical" in tset or "romanization" in tset:
+            continue
+        if _is_excluded_form_tags(tset, lang_code="ar", pos="verb"):
+            continue
+        if not fstr or fstr.lower() in PLACEHOLDER_FORMS:
+            continue
+
+        if "noun-from-verb" in tset:
+            _add(fstr, ["ar-nf-vn"])
+            continue
+        if "participle" in tset:
+            if "active" in tset:
+                _add(fstr, ["ar-nf-part_act"])
+            elif "passive" in tset:
+                _add(fstr, ["ar-nf-part_pass"])
+            continue
+
+        if src is None:
+            if not has_conj:
+                if tset == frozenset({"non-past"}):
+                    _add(fstr, ["ar-pres-3s_m"])
+                elif "first-person" in tset and "past" in tset and "singular" in tset:
+                    _add(fstr, ["ar-past-1s"])
+            continue
+
+        if "passive" in tset or "dual" in tset or "jussive" in tset or "subjunctive" in tset:
+            continue
+        if "active" not in tset:
+            continue
+        slot = _ar_slot(tset)
+        if not slot:
+            continue
+        if "past" in tset and "indicative" in tset:
+            _add(fstr, [f"ar-past-{slot}"])
+        elif "non-past" in tset and "indicative" in tset:
+            _add(fstr, [f"ar-pres-{slot}"])
+        elif "imperative" in tset:
+            _add(fstr, [f"ar-imp-{slot}"])
+
+    return clean
+
+
 def _is_excluded_form_tags(
     tset: frozenset, lang_code: str = "", pos: str = ""
 ) -> bool:
@@ -1835,6 +2167,10 @@ def filter_forms(
         return extract_hu_verb_forms(raw_forms)
     if lang_code == "lt" and pos == "verb":
         return extract_lt_verb_forms(raw_forms, word=word)
+    if lang_code == "hi" and pos == "verb":
+        return extract_hi_verb_forms(raw_forms, word=word)
+    if lang_code == "ar" and pos == "verb":
+        return extract_ar_verb_forms(raw_forms)
 
     cfg = LANGUAGES.get(lang_code, {})
     skip_templates: Set[str] = set(cfg.get("skip_inflection_templates") or ())
@@ -1848,6 +2184,13 @@ def filter_forms(
     has_lv_conj = lang_code == "lv" and pos == "verb" and any(
         fo.get("source") == "conjugation" for fo in raw_list
     )
+    has_el_conj = lang_code == "el" and pos == "verb" and any(
+        fo.get("source") == "conjugation" for fo in raw_list
+    )
+    has_el_active_conj = has_el_conj and any(
+        fo.get("source") == "conjugation" and "active" in (fo.get("tags") or ())
+        for fo in raw_list
+    )
 
     candidates: List[Tuple[str, List[str], frozenset]] = []
     seen: Set[Tuple[str, frozenset]] = set()
@@ -1857,6 +2200,7 @@ def filter_forms(
     fi_inf_long_past_count = 0
     lt_adj_degree: Optional[str] = None
     lt_last_m_nom_sg: Optional[str] = None
+    el_adj_deg_count = 0
     current_template: Optional[str] = None
 
     for f_obj in raw_list:
@@ -2415,8 +2759,214 @@ def filter_forms(
                     and not (tset & {"singular", "plural"})
                 ):
                     continue
+        elif lang_code == "el":
+            if "romanization" in tset or "literally" in tset or "abbreviation" in tset:
+                continue
+            if form_str.startswith(("-", "\u2011", "–", "—")) or form_str.endswith(("'", "’")):
+                continue
+            if pos == "adj":
+                if (tset & {"comparative", "superlative"}):
+                    if "masculine" in tset and "nominative" in tset and "singular" in tset:
+                        el_adj_deg_count += 1
+                        if el_adj_deg_count == 1:
+                            tags = ["comparative"]
+                        elif el_adj_deg_count == 2:
+                            tags = ["superlative"]
+                        else:
+                            continue
+                        tset = frozenset(tags)
+                    elif src is None and "comparative" in tset:
+                        tags = ["comparative"]
+                        tset = frozenset(tags)
+                    elif src is None and "superlative" in tset:
+                        tags = ["superlative"]
+                        tset = frozenset(tags)
+                    else:
+                        continue
+                else:
+                    if (tset & OBLIQUE_CASE_TAGS) or "dual" in tset:
+                        continue
+                    if src == "declension" and "nominative" not in tset:
+                        continue
+                    if "masculine" in tset and "singular" in tset:
+                        continue
+            elif pos == "verb":
+                if current_template == "el-decl-adj":
+                    if (tset & OBLIQUE_CASE_TAGS) or "dual" in tset or (tset & {"comparative", "superlative"}):
+                        continue
+                    if src == "declension" and "nominative" not in tset:
+                        continue
+                    if "masculine" in tset and "singular" in tset:
+                        continue
+                    tags = ["el-part-adj", *tags]
+                    tset = frozenset(tags)
+                else:
+                    if " " in form_str:
+                        continue
+                    if tset & {"future", "continuative", "progressive"}:
+                        continue
+                    if src is None:
+                        if tset == frozenset({"passive"}):
+                            tags = ["el-nf-pass_pres"]
+                            tset = frozenset(tags)
+                        elif tset == frozenset({"passive", "past"}):
+                            tags = ["el-nf-pass_past"]
+                            tset = frozenset(tags)
+                        elif tset == frozenset({"participle", "passive", "perfect"}):
+                            tags = ["el-nf-part_pass"]
+                            tset = frozenset(tags)
+                        elif not has_el_conj and tset == frozenset({"past"}):
+                            tags = ["aorist", "first-person", "singular"]
+                            tset = frozenset(tags)
+                        elif not has_el_conj and tset == frozenset({"imperfect"}):
+                            tags = ["imperfect", "first-person", "singular"]
+                            tset = frozenset(tags)
+                        else:
+                            continue
+                    else:
+                        if "participle" in tset:
+                            if "active" in tset and "present" in tset:
+                                tags = ["el-nf-part_pres"]
+                                tset = frozenset(tags)
+                            elif "passive" in tset and "past" in tset:
+                                tags = ["el-nf-part_pass"]
+                                tset = frozenset(tags)
+                            else:
+                                continue
+                        elif "infinitive-aorist" in tset:
+                            if has_el_active_conj and "passive" in tset:
+                                continue
+                            tags = ["el-nf-inf_aor"]
+                            tset = frozenset(tags)
+                        elif has_el_active_conj and "passive" in tset:
+                            # On active verbs, keep only passive present 1s & passive past 1s as non-finite links
+                            if "first-person" in tset and "singular" in tset and "indicative" in tset:
+                                if "present" in tset:
+                                    tags = ["el-nf-pass_pres"]
+                                    tset = frozenset(tags)
+                                elif "past" in tset and "perfective" in tset:
+                                    tags = ["el-nf-pass_past"]
+                                    tset = frozenset(tags)
+                                else:
+                                    continue
+                            else:
+                                continue
+            elif pos in ("noun", "name", "pron"):
+                if "dative" in tset:
+                    continue
+                if src is None and tset == frozenset({"neuter"}):
+                    continue
+        elif lang_code == "hi":
+            if "romanization" in tset or pos == "suffix":
+                continue
+            if pos == "adj":
+                if "comparative" in tset:
+                    tags = ["comparative"]
+                    tset = frozenset(tags)
+                elif "superlative" in tset:
+                    tags = ["superlative"]
+                    tset = frozenset(tags)
+                elif (
+                    ("direct" in tset and "feminine" in tset and "singular" in tset)
+                    or (src is None and tset == frozenset({"feminine"}))
+                ):
+                    tags = ["hi-adj-f"]
+                    tset = frozenset(tags)
+                elif "direct" in tset and "masculine" in tset and "plural" in tset:
+                    tags = ["hi-adj-m-obl-pl"]
+                    tset = frozenset(tags)
+                else:
+                    continue
+            elif pos in ("noun", "name", "pron"):
+                if "adessive" in tset:
+                    continue
+                if "formal" in tset and "plural" in tset:
+                    tags = ["plural"]
+                    tset = frozenset(tags)
+        elif lang_code == "ar":
+            if tset & {"romanization", "construct", "paucal", "Classical", "unknown"}:
+                continue
+            if pos not in ("noun", "name", "pron", "verb", "adj"):
+                continue
+            if pos in ("noun", "name", "pron"):
+                if src == "declension":
+                    if "dual" in tset:
+                        if "indefinite" in tset and "nominative" in tset:
+                            tags = ["ar-du-nom"]
+                            tset = frozenset(tags)
+                        elif "indefinite" in tset and "informal" in tset:
+                            tags = ["ar-du-obl"]
+                            tset = frozenset(tags)
+                        else:
+                            continue
+                    elif "informal" in tset and ("indefinite" in tset or "definite" in tset):
+                        num = "pl" if "plural" in tset else "sg"
+                        st = "def" if "definite" in tset else "indef"
+                        tags = [f"ar-{num}-{st}"]
+                        tset = frozenset(tags)
+                    else:
+                        continue
+                else:
+                    if tset & {"nominative", "accusative", "genitive"}:
+                        continue
+                    if "singulative" in tset:
+                        tags = ["ar-sing"]
+                        tset = frozenset(tags)
+                    elif "collective" in tset:
+                        tags = ["ar-coll"]
+                        tset = frozenset(tags)
+                    elif "dual" in tset:
+                        tags = ["ar-du-nom"]
+                        tset = frozenset(tags)
+                    elif not (tset & {"plural", "feminine", "masculine"}):
+                        continue
+            elif pos == "adj":
+                if "elative" in tset:
+                    tags = ["comparative"]
+                    tset = frozenset(tags)
+                elif src is None:
+                    if "dual" in tset or "informal" in tset:
+                        continue
+                    if not (tset & {"feminine", "masculine", "plural", "common"}):
+                        continue
+                else:
+                    # Fallback from declension table: informal indefinite feminine & plurals only
+                    if "informal" not in tset or "indefinite" not in tset or "dual" in tset:
+                        continue
+                    if "masculine" in tset and "singular" in tset:
+                        continue
+                    if "feminine" in tset and "singular" in tset:
+                        tags = ["feminine"]
+                        tset = frozenset(tags)
+                    elif "masculine" in tset and "plural" in tset:
+                        tags = ["masculine", "plural"]
+                        tset = frozenset(tags)
+                    elif "feminine" in tset and "plural" in tset:
+                        tags = ["feminine", "plural"]
+                        tset = frozenset(tags)
+                    else:
+                        continue
+        elif lang_code == "vi":
+            if "romanization" in tset:
+                continue
+            if not (pos == "noun" and "classifier" in tset):
+                continue
+        elif lang_code == "id":
+            if tset & {"root", "causative", "abbreviation", "acronym", "initialism", "used-in-the-form"}:
+                continue
+            if pos == "verb":
+                if "nominative" in tset:
+                    continue
+                if not (tset & {"active", "passive", "imperative", "jussive"}):
+                    continue
+            elif pos == "adj":
+                if not (tset & {"comparative", "superlative", "equative"}):
+                    continue
+            elif pos in ("noun", "name", "pron"):
+                if tset != frozenset({"plural"}):
+                    continue
 
-        if pos == "adj" and not is_slavic and lang_code not in ("fi", "et", "hu", "lt", "lv"):
+        if pos == "adj" and not is_slavic and lang_code not in ("fi", "et", "hu", "lt", "lv", "el", "hi", "ar", "id"):
             if lang_code == "nl":
                 # Keep bare comparative/superlative and single inflected (-e) positive form
                 if tset == frozenset({"definite", "positive"}):
@@ -2541,8 +3091,12 @@ def structure_forms(
                 form_scripts["hant"] = form
             continue
 
-        # Japanese & Korean noun counters / Korean hanja script counterpart
+        # Japanese, Korean & Vietnamese noun counters/classifiers / Korean hanja script counterpart
         if lang_code in ("ja", "ko") and "counter" in tset:
+            if "counter" not in headline:
+                headline["counter"] = form
+            continue
+        if lang_code == "vi" and "classifier" in tset:
             if "counter" not in headline:
                 headline["counter"] = form
             continue
@@ -2720,6 +3274,101 @@ def structure_forms(
                 continue
 
         if pos == "verb":
+            # Hindi normalized verb tags
+            if lang_code == "hi":
+                tag0 = tags[0] if tags else ""
+                if tag0.startswith("hi-nf-"):
+                    _put("non_finite", tag0[6:], form)
+                elif tag0.startswith("hi-pres-"):
+                    _put("pres_ind", tag0[8:], form)
+                elif tag0.startswith("hi-past-"):
+                    _put("past_ind", tag0[8:], form)
+                elif tag0.startswith("hi-fut-m-"):
+                    _put("fut_ind", tag0[9:], form)
+                elif tag0.startswith("hi-fut-f-"):
+                    _put("fut_f", tag0[9:], form)
+                elif tag0.startswith("hi-subj-"):
+                    _put("subj_pres", tag0[8:], form)
+                elif tag0.startswith("hi-imp-"):
+                    _put("imp", tag0[7:], form)
+                else:
+                    _record_unmapped(form, tags)
+                continue
+
+            # Arabic normalized verb tags
+            if lang_code == "ar":
+                tag0 = tags[0] if tags else ""
+                if tag0.startswith("ar-nf-"):
+                    _put("non_finite", tag0[6:], form)
+                elif tag0.startswith("ar-past-"):
+                    _put("past_ind", tag0[8:], form)
+                elif tag0.startswith("ar-pres-"):
+                    _put("pres_ind", tag0[8:], form)
+                elif tag0.startswith("ar-imp-"):
+                    _put("imp", tag0[7:], form)
+                else:
+                    _record_unmapped(form, tags)
+                continue
+
+            # Indonesian voice-based verb forms
+            if lang_code == "id":
+                if "passive" in tset and "reflexive" in tset:
+                    _put("voice", "pass_ter", form)
+                elif "active" in tset:
+                    _put("voice", "act", form)
+                elif "passive" in tset:
+                    _put("voice", "pass", form)
+                elif "imperative" in tset:
+                    _put("voice", "imp", form)
+                elif "jussive" in tset:
+                    _put("voice", "juss", form)
+                else:
+                    _record_unmapped(form, tags)
+                continue
+
+            # Greek standalone participle entries (`el-decl-adj`) & non-finite / aspectual forms
+            if lang_code == "el":
+                if "el-part-adj" in tset:
+                    if "neuter" in tset and "plural" in tset:
+                        _put("adj_forms", "np", form)
+                    elif "feminine" in tset and "plural" in tset:
+                        _put("adj_forms", "fp", form)
+                    elif "masculine" in tset and "plural" in tset:
+                        _put("adj_forms", "mp", form)
+                    elif "feminine" in tset:
+                        _put("adj_forms", "f", form)
+                    elif "neuter" in tset:
+                        _put("adj_forms", "n", form)
+                    continue
+                tag0 = tags[0] if tags else ""
+                if tag0.startswith("el-nf-"):
+                    _put("non_finite", tag0[6:], form)
+                    continue
+                pslot_el = _extract_person_slot(tset)
+                if "imperative" in tset:
+                    grp_el = "imp_impf" if "imperfective" in tset else "imp"
+                    if pslot_el:
+                        _put(grp_el, pslot_el, form)
+                    elif "plural" in tset:
+                        _put(grp_el, "2p", form)
+                    else:
+                        _put(grp_el, "2s", form)
+                    continue
+                if "dependent" in tset and pslot_el:
+                    _put("dep", pslot_el, form)
+                    continue
+                if "imperfect" in tset and pslot_el:
+                    _put("impf_ind", pslot_el, form)
+                    continue
+                if ("past" in tset or "aorist" in tset) and pslot_el:
+                    _put("aorist", pslot_el, form)
+                    continue
+                if "present" in tset and pslot_el:
+                    _put("pres_ind", pslot_el, form)
+                    continue
+                _record_unmapped(form, tags)
+                continue
+
             # Latvian standalone participle entries (`lv-decl-part`)
             if "lv-part-adj" in tset:
                 if "feminine" in tset and "plural" in tset:
@@ -2928,6 +3577,56 @@ def structure_forms(
             continue
 
         if pos in ("noun", "name", "pron"):
+            # Hindi 3-case noun paradigm (`direct`, `oblique`, `vocative` x sg/pl)
+            if lang_code == "hi":
+                hi_case = (
+                    "dir"
+                    if "direct" in tset
+                    else "obl"
+                    if "oblique" in tset
+                    else "voc"
+                    if "vocative" in tset
+                    else None
+                )
+                if hi_case:
+                    num_grp = "pl" if "plural" in tset else "sg"
+                    _put(num_grp, hi_case, form)
+                    if num_grp == "pl" and hi_case == "dir" and not plural_from_table:
+                        headline["plural"] = form
+                        plural_from_table = True
+                    continue
+
+            # Arabic pausal indefinite/definite + dual + singulative/collective noun paradigm
+            if lang_code == "ar":
+                tag0 = tags[0] if tags else ""
+                if tag0 == "ar-sg-indef":
+                    _put("sg", "indef", form)
+                    continue
+                if tag0 == "ar-sg-def":
+                    _put("sg", "def", form)
+                    continue
+                if tag0 == "ar-pl-indef":
+                    _put("pl", "indef", form)
+                    if not plural_from_table:
+                        headline["plural"] = form
+                        plural_from_table = True
+                    continue
+                if tag0 == "ar-pl-def":
+                    _put("pl", "def", form)
+                    continue
+                if tag0 == "ar-du-nom":
+                    _put("du", "nom", form)
+                    continue
+                if tag0 == "ar-du-obl":
+                    _put("du", "obl", form)
+                    continue
+                if tag0 == "ar-sing":
+                    _put("sg", "sing", form)
+                    continue
+                if tag0 == "ar-coll":
+                    _put("sg", "coll", form)
+                    continue
+
             # Bulgarian definiteness / count-form / vocative noun paradigm
             if lang_code == "bg":
                 num_grp = "pl" if "plural" in tset else "sg"
@@ -3030,6 +3729,57 @@ def structure_forms(
             continue
 
         if pos == "adj":
+            if lang_code == "hi":
+                if "hi-adj-f" in tset:
+                    _put("adj_forms", "f", form)
+                    continue
+                if "hi-adj-m-obl-pl" in tset:
+                    _put("adj_forms", "m_obl_pl", form)
+                    continue
+                _record_unmapped(form, tags)
+                continue
+            if lang_code == "id":
+                if "equative" in tset:
+                    _put("adj_forms", "eq", form)
+                    continue
+                _record_unmapped(form, tags)
+                continue
+            if lang_code == "el":
+                if "neuter" in tset and "plural" in tset:
+                    _put("adj_forms", "np", form)
+                    continue
+                if "feminine" in tset and "plural" in tset:
+                    _put("adj_forms", "fp", form)
+                    continue
+                if "masculine" in tset and "plural" in tset:
+                    _put("adj_forms", "mp", form)
+                    continue
+                if "feminine" in tset:
+                    _put("adj_forms", "f", form)
+                    continue
+                if "neuter" in tset:
+                    _put("adj_forms", "n", form)
+                    continue
+                if "plural" in tset:
+                    _put("adj_forms", "pl", form)
+                    continue
+                _record_unmapped(form, tags)
+                continue
+            if lang_code == "ar":
+                if "feminine" in tset and "plural" in tset:
+                    _put("adj_forms", "fp", form)
+                    continue
+                if "masculine" in tset and "plural" in tset:
+                    _put("adj_forms", "mp", form)
+                    continue
+                if "feminine" in tset:
+                    _put("adj_forms", "f", form)
+                    continue
+                if "plural" in tset:
+                    _put("adj_forms", "pl", form)
+                    continue
+                _record_unmapped(form, tags)
+                continue
             if lang_code in ("fi", "et"):
                 if "adj-gen" in tset:
                     _put("adj_forms", "gen", form)
@@ -3243,6 +3993,46 @@ def structure_forms(
                 )
                 if p and p.lower() != word.lower()
             ]
+        elif lang_code == "el":
+            parts = [
+                p
+                for p in (
+                    inflections.get("aorist", {}).get("1s")
+                    or inflections.get("impf_ind", {}).get("1s"),
+                    inflections.get("dep", {}).get("1s"),
+                    inflections.get("non_finite", {}).get("part_pass"),
+                )
+                if p and p.lower() != word.lower()
+            ]
+        elif lang_code == "hi":
+            nf = inflections.get("non_finite", {})
+            parts = [
+                p
+                for p in (
+                    nf.get("stem"),
+                    nf.get("part_hab"),
+                    nf.get("part_perf"),
+                )
+                if p and p.lower() != word.lower()
+            ]
+        elif lang_code == "ar":
+            nf = inflections.get("non_finite", {})
+            parts = [
+                p
+                for p in (
+                    inflections.get("pres_ind", {}).get("3s_m"),
+                    nf.get("vn"),
+                    nf.get("part_act"),
+                )
+                if p and strip_arabic_diacritics(p) != strip_arabic_diacritics(word)
+            ]
+        elif lang_code == "id":
+            vc = inflections.get("voice", {})
+            parts = [
+                p
+                for p in (vc.get("act"), vc.get("pass"))
+                if p and p.lower() != word.lower()
+            ]
         else:
             p1 = inflections.get("pres_ind", {}).get("3s") or inflections.get(
                 "pres_ind", {}
@@ -3305,6 +4095,8 @@ def _extract_word_list(
             continue
         if accent_mode:
             w = normalize_editorial_accents(w, accent_mode).strip()
+        if DEVANAGARI_RE.search(w):
+            w = TRAILING_PAREN_RE.sub("", w).strip()
         if not w:
             continue
         wl = w.lower()
@@ -3328,16 +4120,21 @@ def compute_summed_lemma_zipf(
     wf_lc = _wf_lang(lang_code)
     if wf_lc not in AVAILABLE_WORDFREQ_LANGS:
         return 0.0
-    if not LANGUAGES.get(lang_code, {}).get("sum_form_zipf", True):
+    cfg = LANGUAGES.get(lang_code, {})
+    if not cfg.get("sum_form_zipf", True):
         z = zipf_frequency(word, wf_lc)
         return round(z, 2) if z > 0 else 0.0
-    surface_forms = {word.lower()}
+    strip_ar = bool(cfg.get("strip_arabic_diacritics_for_lookup"))
+    base = strip_arabic_diacritics(word.lower()) if strip_ar else word.lower()
+    surface_forms = {base}
     for f_obj in clean_forms:
-        if any(t in ("aspect-pf", "aspect-impf") for t in (f_obj.get("tags") or ())):
+        if any(t in NON_INFLECTION_TAGS for t in (f_obj.get("tags") or ())):
             continue
         f_str = f_obj.get("form", "").strip()
         if f_str and " " not in f_str:
-            surface_forms.add(f_str.lower())
+            norm = strip_arabic_diacritics(f_str.lower()) if strip_ar else f_str.lower()
+            if norm:
+                surface_forms.add(norm)
     total_prob = sum(word_frequency(f, wf_lc) for f in surface_forms)
     return round(math.log10(total_prob * 1e9), 2) if total_prob > 0 else 0.0
 
@@ -3492,6 +4289,20 @@ def transform_entry(
         latn = extract_ko_romanization(entry)
         if latn:
             scripts["latn"] = latn
+    elif scripts_mode == "romanization":
+        latn = extract_romanization_script(entry)
+        if latn:
+            scripts["latn"] = latn
+    elif scripts_mode == "arabic":
+        vocalized, latn = extract_arabic_scripts(entry)
+        if vocalized:
+            scripts["vocalized"] = vocalized
+        if latn:
+            scripts["latn"] = latn
+    elif scripts_mode == "id":
+        diac = extract_id_diacritic_script(entry)
+        if diac:
+            scripts["diacritic"] = diac
     elif scripts_mode == "cyrillic":
         stressed, latn = extract_cyrillic_scripts(entry, lang_code=lang_code)
         if stressed:
@@ -3815,6 +4626,8 @@ def build_language_pack(
     exclude_non_mandarin = bool(cfg.get("exclude_non_mandarin_only"))
     require_latin = bool(cfg.get("require_latin_script"))
     exclude_non_croatian = bool(cfg.get("exclude_non_croatian_only"))
+    exclude_cjk = bool(cfg.get("exclude_cjk_script"))
+    strip_ar_lookup = bool(cfg.get("strip_arabic_diacritics_for_lookup"))
 
     for entry, raw_bytes in tqdm(
         iter_kaikki_jsonl_with_sizes(kaikki_path, limit=limit),
@@ -3826,6 +4639,9 @@ def build_language_pack(
             collector.skipped_empty_word += 1
             continue
         if require_latin and has_cyrillic(word):
+            collector.skipped_no_sense += 1
+            continue
+        if exclude_cjk and has_cjk(word):
             collector.skipped_no_sense += 1
             continue
         word_lower = word.lower()
@@ -3919,11 +4735,15 @@ def build_language_pack(
 
         # Register reverse surface-form lookup entries from this lemma's own inflections & scripts
         for f_obj in clean_forms:
-            if any(t in ("aspect-pf", "aspect-impf") for t in (f_obj.get("tags") or ())):
+            if any(t in NON_INFLECTION_TAGS for t in (f_obj.get("tags") or ())):
                 continue
             surf = f_obj["form"].strip().lower()
             if surf and surf != word_lower:
                 form_lookup_pairs.add((surf, lemma_id))
+                if strip_ar_lookup:
+                    unvoc = strip_arabic_diacritics(surf)
+                    if unvoc and unvoc != surf and unvoc != word_lower:
+                        form_lookup_pairs.add((unvoc, lemma_id))
         for hk in (
             "plural",
             "feminine",
@@ -3936,9 +4756,13 @@ def build_language_pack(
                 surf = val.strip().lower()
                 if surf and surf != word_lower:
                     form_lookup_pairs.add((surf, lemma_id))
+                    if strip_ar_lookup:
+                        unvoc = strip_arabic_diacritics(surf)
+                        if unvoc and unvoc != surf and unvoc != word_lower:
+                            form_lookup_pairs.add((unvoc, lemma_id))
         for sk, sval in (struct.get("scripts") or {}).items():
             surf = sval.strip().lower()
-            if not surf or surf == word_lower or sk in ("pinyin", "stressed"):
+            if not surf or surf == word_lower or sk in ("pinyin", "stressed", "diacritic"):
                 continue
             if sk == "latn" and len(surf) < 2:
                 continue
@@ -3970,10 +4794,14 @@ def build_language_pack(
     resolved_redirects = 0
     for surf_lower, targets in deferred_form_of:
         matched_any = False
+        surf_plain = strip_arabic_diacritics(surf_lower) if strip_ar_lookup else surf_lower
         for target_lower in targets:
-            for lid in word_lower_to_ids.get(target_lower, ()):
-                if surf_lower != target_lower:
+            t_key = strip_arabic_diacritics(target_lower) if strip_ar_lookup else target_lower
+            for lid in word_lower_to_ids.get(t_key, ()):
+                if surf_lower != t_key:
                     form_lookup_pairs.add((surf_lower, lid))
+                    if strip_ar_lookup and surf_plain and surf_plain != surf_lower and surf_plain != t_key:
+                        form_lookup_pairs.add((surf_plain, lid))
                     matched_any = True
         if matched_any:
             resolved_redirects += 1
