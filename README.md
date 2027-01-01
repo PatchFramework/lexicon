@@ -58,14 +58,20 @@ using the English Wiktionary edition for uniform English glosses):
 | `de` | German     | Deutsch     |           ~103,000 |                 ~99 MB | Gender, noun cases, verb conjugations |
 | `en` | English    | English     |           ~961,000 |                ~534 MB | Full English lexicon |
 | `es` | Spanish    | Español     |           ~124,000 |                ~103 MB | Gender, full Romance verb & adj inflections |
+| `et` | Estonian   | Eesti       |             ~8,600 |                  ~6 MB | 14-case noun declensions, synthetic verb paradigms (`ma`/`da`-infinitives), core adj stems |
+| `fi` | Finnish    | Suomi       |           ~181,000 |                ~273 MB | 11 core noun cases (possessive grids pruned), verb paradigms + passive, core adj stems |
 | `fr` | French     | Français    |           ~103,000 |                 ~59 MB | Gender, verb conjugations, adj agreement, IPA-form filtering |
 | `hr` | Croatian   | Hrvatski    |            ~32,000 |                 ~34 MB | Latin-script Croatian subset, pitch-accent normalization, 7-case nouns, `aspect` pairs |
+| `hu` | Hungarian  | Magyar      |            ~42,000 |                 ~55 MB | 18-case noun declensions (possessive grids pruned), normalized indefinite/definite verbs |
 | `it` | Italian    | Italiano    |           ~139,000 |                 ~77 MB | Gender, editorial stress-accent normalization, `compound_of` pruning |
 | `ja` | Japanese   | 日本語      |           ~112,000 |                 ~49 MB | `scripts` (`kana`, `latn`), modern verb/adj conjugations, MeCab tokenization |
 | `ko` | Korean     | 한국어      |            ~43,000 |                 ~22 MB | `scripts` (`latn`, `hanja`), speech-level conjugations, MeCab-ko tokenization |
+| `lt` | Lithuanian | Lietuvių    |             ~9,700 |                  ~9 MB | Pitch-accent normalization, 7-case nouns, normalized 5-tense/mood verbs, adj agreement |
+| `lv` | Latvian    | Latviešu    |            ~17,000 |                 ~17 MB | 7-case nouns, verb conjugations + debitive, participle & definite/indefinite adj agreement |
 | `nl` | Dutch      | Nederlands  |            ~74,000 |                 ~31 MB | Gender, verb conjugations (`ik`/`jij`/`hij`/`wij`), `-e` adjective inflection |
 | `pl` | Polish     | Polski      |           ~114,000 |                 ~89 MB | 7-case noun declensions, synthetic past/present/future verbs & `aspect` pairs, virile agreement |
 | `pt` | Portuguese | Português   |            ~88,000 |                 ~60 MB | Gender, personal infinitive & Romance inflections |
+| `ro` | Romanian   | Română      |           ~108,000 |                 ~40 MB | 3-gender nouns (def/indef & gen-dat), Romance verb conjugations, adj agreement |
 | `ru` | Russian    | Русский     |            ~63,000 |                 ~91 MB | `scripts` (`stressed`, `latn`), 6-case nouns, verb conjugations & `aspect` pairs, pre-1918 pruning |
 | `sk` | Slovak     | Slovenčina  |            ~12,000 |                  ~6 MB | Normalized `sk-ndecl` & `sk-conj` paradigms, `aspect` pairs, nominative adjective agreement |
 | `sl` | Slovenian  | Slovenščina |             ~6,100 |                  ~3 MB | Singular/dual/plural nouns & verbs, supine, tonal-diacritic normalization, `aspect` pairs |
@@ -326,7 +332,7 @@ python build_lexicon.py --lang de --limit 10000 --keep-sqlite
 
 | Flag                   | Default      | Description                                                                 |
 | :--------------------- | :----------- | :-------------------------------------------------------------------------- |
-| `--lang <code>...`     | —            | One or more language codes to build (`bg`, `cs`, `da`, `de`, `en`, `es`, `fr`, `hr`, `it`, `ja`, `ko`, `nl`, `pl`, `pt`, `ru`, `sk`, `sl`, `sv`, `tr`, `uk`, `zh`). |
+| `--lang <code>...`     | —            | One or more language codes to build (`bg`, `cs`, `da`, `de`, `en`, `es`, `et`, `fi`, `fr`, `hr`, `hu`, `it`, `ja`, `ko`, `lt`, `lv`, `nl`, `pl`, `pt`, `ro`, `ru`, `sk`, `sl`, `sv`, `tr`, `uk`, `zh`). |
 | `--all`                | `false`      | Build all languages configured in `lexicon_config.py`.                      |
 | `--cache-dir <path>`   | `data_cache` | Directory for cached Kaikki/Tatoeba downloads.                              |
 | `--output-dir <path>`  | `output`     | Output directory for archives, attributions, and `manifest.json`.           |
